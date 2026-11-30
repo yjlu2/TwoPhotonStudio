@@ -1,0 +1,59 @@
+TwoPhoton Studio - workflow recording and batch analysis
+
+Recording:
+1. Tools > Batch workflow > Start recording.
+2. Import one representative dataset. Run Register / Denoise, Detect / Merge ROIs,
+   Compute traces, and Export Fall.mat with the desired parameters.
+3. Tools > Batch workflow > Stop recording and save. Save the workflow JSON.
+   Only successful steps are recorded. A new registration replaces earlier
+   attempted settings. Multiple automatic ROI detectors/merge steps may be recorded.
+
+Replay:
+1. Tools > Batch workflow > Batch analysis.
+2. Load the recorded JSON, or use the current settings for a standard four-step workflow.
+3. Add dataset. Each dataset must be one FOV, plane and channel. Use Add TIFF files
+   repeatedly to select stacks from different folders. Check their displayed order.
+   Edit dataset reopens the file list. Save group list preserves assignments for later use.
+4. Choose an output parent and Start batch. A new Batch_timestamp_id folder is created.
+   Each dataset gets independent session.npy, Fall.mat, intermediate analysis files,
+   batch.log, workflow.json and review_required.json. No existing analysis is overwritten.
+5. Open selected session after processing, or drag its session.npy into the main viewer,
+   to review cells, delete/add ROIs and recompute traces as needed.
+
+Execution and failures:
+- Tasks run sequentially to avoid multiple models competing for GPU memory.
+- Each dataset runs in a fresh process. The worker and its model subprocesses
+  must exit before the next dataset starts, including after failure. Native
+  memory caches are not carried over to the next dataset. Only paths, counts
+  and status records return to the batch coordinator; movies/traces stay on disk.
+- The report records worker PID, confirmed exit, peak process-tree CPU commit
+  (MiB), and coordinator private commit before/after each dataset. These are
+  CPU memory counters, not GPU-memory measurements.
+- The Processing log viewer retains the latest 2,000 text blocks. Full logs
+  remain on disk. Large-FOV projection scratch buffers and MAT input loading
+  are bounded separately from the analysis algorithms' own memory requirements.
+- One large dataset/model can still exceed available RAM/VRAM. Its error is
+  logged, its processes are closed, and the next dataset uses a fresh worker.
+  A cleanup failure stops the batch instead of starting another dataset.
+- Stop terminates the current worker and its model subprocesses. Completed datasets
+  remain available. Incomplete groups can be rerun in a new batch using the saved group list.
+- One failed dataset does not block later datasets. A full disk aborts the batch.
+- batch_report.csv/json lists completion status, frame/ROI counts, output and error logs.
+  Open selected log opens an individual dataset log.
+- Each completed step checkpoints session.npy. A failed dataset may therefore still
+  have a usable session at its last completed step.
+
+What is deliberately not replayed:
+- Specimen-specific manual ROI coordinates, additions/deletions, cell-label decisions,
+  imported masks, manual neuropil masks and manual valid-area changes.
+- Brightness/contrast and viewer navigation (these are display operations).
+- Stimulus synchronization import and stimulus-aligned analyses are not part of this
+  automatic batch workflow. Import the appropriate MAT separately where needed.
+- Do not assume all automatically detected ROIs are confirmed neurons. Each result is
+  marked review_required. Registered TIFF saving follows the recorded run settings.
+
+Compatibility:
+- All datasets use the recorded frame rate, tau, detector/model and extraction settings.
+  If recordings require different settings, use separate workflow templates/batches.
+- Paths to Python/model environments must be valid on the current computer.
+- PROFILE detection snapshots its matching JSON configuration in the recorded recipe.

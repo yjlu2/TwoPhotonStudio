@@ -1,4 +1,12 @@
-# Release validation — 2026-11-18
+# Release validation
+
+## TwoPhoton Studio 0.1.0
+
+The application update retains the Conda environments and dependency pins from 0.0.1. The 0.1.0 source checks verified the bundled asset hashes and the installation configuration. On Windows, the installed entry point opened the 0.1.0 GUI and its background worker imported a synthetic multi-frame TIFF.
+
+To check an installed build on your own machine, run `python install.py --check` from its source directory. See [Local installation](README.md#local-installation) and [GitHub Actions](https://github.com/yjlu2/TwoPhotonStudio/actions).
+
+## TwoPhoton Studio 0.0.1 — 2026-11-18
 
 This record describes the Windows Conda source edition 0.0.1, based on the current
 TwoPhoton Studio 1.3.4 application. Tests used synthetic data, not experimental datasets.

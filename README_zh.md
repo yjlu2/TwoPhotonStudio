@@ -1,168 +1,114 @@
-# TwoPhoton Studio：Windows / Conda 安装教程
+# TwoPhoton Studio
 
 <img src="app/assets/twophoton-studio.png" width="96" alt="TwoPhoton Studio 图标">
 
-这是可放到 GitHub 的源码发布版 **0.0.1**，基于当前 TwoPhoton Studio 1.3.4 功能。
-界面全部为英文。软件许可证为 GPL-3.0；第三方组件保留各自许可证。
+TwoPhoton Studio 是基于 Suite2p 的双光子钙成像处理软件。**v0.1.0** 加入流程录制和批量分析，界面使用英文。[English README](README.md) · [版本说明](docs/releases/v0.1.0.md)
 
-## 1. 安装前准备
+<a id="local-installation"></a>
 
-- Windows 10/11，64 位。当前版本没有宣称支持 Linux/macOS。
-- 已安装 Miniforge、Miniconda 或 Anaconda。新用户可使用
-  [Miniforge 官方安装包](https://github.com/conda-forge/miniforge#miniforge3)。
-- GPU 模式需要 NVIDIA 显卡及兼容驱动。没有 NVIDIA GPU 时使用 CPU 安装命令。
-- 建议为 CUDA 安装及缓存预留至少 20 GB；实际占用取决于下载和 Conda 包。
-- MATLAB 按用户已安装处理，不需要另装 MATLAB Runtime。
-- 首次安装需要访问 conda-forge、PyPI、PyTorch 和 Hugging Face。
+## 本地安装（Local installation）
 
-## 2. 下载整个源码文件夹
+### 系统要求
 
-在 GitHub 仓库中选择 **Code → Download ZIP**，解压到例如：
+- Windows 10 或 11，64 位。
+- 安装 [Miniforge](https://github.com/conda-forge/miniforge#miniforge3)、Miniconda 或 Anaconda 中任意一种。
+- GPU 模式需要 NVIDIA 显卡及支持 CUDA 12.8 PyTorch 构建的驱动。安装脚本使用预编译 PyTorch 包，无需单独安装 CUDA Toolkit。没有兼容显卡时使用 CPU 模式。
+- 本地可写目录。CUDA 安装和下载缓存建议预留约 20 GB，另为原始 TIFF、配准和分析结果留出空间。
+- 首次安装需联网。Cellpose-SAM 权重约 1.23 GB，连同依赖下载和安装自检，耗时取决于网速和机器配置。
 
-```text
-D:\TwoPhotonStudio
-```
+### 1. 下载源码
 
-这个文件夹内应直接包含 `install.py`、`Launch.cmd`、`app`、`requirements`。
-不要只下载 studio.py。可以选择 F 盘等其他位置，后面的命令替换成真实路径。
-不要在 ZIP 内运行，也不要放到只读目录。安装后不要直接搬动 Conda 环境。
+**下载 ZIP（无需 Git）**。在 [v0.1.0 Releases](https://github.com/yjlu2/TwoPhotonStudio/releases/tag/v0.1.0) 下载 **TwoPhotonStudio-0.1.0-source.zip**，完整解压。下面以 `D:\TwoPhotonStudio-0.1.0` 为例，换盘时把命令中的路径换成实际位置。该目录下应直接看到 `install.py`、`Launch.cmd`、`app` 和 `requirements`。
 
-如果使用 Git，在希望存放源码的目录打开 Anaconda Prompt，然后运行：
+**或者用 Git 下载**。已安装 Git 的用户可在 **Anaconda Prompt** 或 **Miniforge Prompt** 运行：
 
 ```bat
-git clone https://github.com/yjlu2/TwoPhotonStudio.git
-cd TwoPhotonStudio
+git clone --branch v0.1.0 https://github.com/yjlu2/TwoPhotonStudio.git D:\TwoPhotonStudio-0.1.0
 ```
 
-源码仓库：[yjlu2/TwoPhotonStudio](https://github.com/yjlu2/TwoPhotonStudio)。
-接着按第 3 节安装依赖。
+### 2. 在 Conda Prompt 安装
 
-## 3. 安装所有 Python 依赖及默认模型
-
-打开 **Anaconda Prompt** 或 **Miniforge Prompt**。以下是 CMD/Anaconda Prompt 命令，
-不是 MATLAB 命令：
+打开开始菜单中的 **Anaconda Prompt** 或 **Miniforge Prompt**，输入以下命令。安装器会自行创建专用环境，可以直接在 `(base)` 提示符运行。
 
 ```bat
-cd /d D:\TwoPhotonStudio
+conda --version
+cd /d "D:\TwoPhotonStudio-0.1.0"
 python install.py --device cuda
 ```
 
-没有 NVIDIA GPU / 希望使用 CPU：
+没有 NVIDIA 显卡或希望使用 CPU 时，最后一行换成：
 
 ```bat
-cd /d D:\TwoPhotonStudio
 python install.py --device cpu
 ```
 
-安装脚本会完成：
+等屏幕显示 **INSTALLATION COMPLETE**。安装器会安装当前本地源码并配置两个独立环境：
 
-1. 创建独立的 `.local\envs\gui` 与 `.local\envs\models` 环境。
-2. 安装固定版本的 Suite2p、PyTorch、Cellpose-SAM、PyQt、NumPy、SciPy、
-   TIFF 编解码、MAT 读写、PROFILE/SUPPORT 所需库及传递依赖。
-3. 检查随源码提供的 PROFILE / SUPPORT 文件及默认模型的完整性。
-4. 下载约 **1.23 GB** Cellpose-SAM 权重并核对官方固定版本的 SHA256。
-5. 检查依赖冲突，启动无界面显示的 GUI 测试，运行 GPU 运算和三个模型的小图测试。
-6. 写入当前机器的环境路径、启动脚本和安装报告。
+| 环境 | 内容 |
+| --- | --- |
+| `.local\envs\gui` | Python 3.10、Suite2p 0.10.3、PyQt5、TIFF/MAT 读写和绘图 |
+| `.local\envs\models` | Python 3.11、Suite2p 1.0.0.1、PyTorch 2.7、Cellpose-SAM 4.0.8、PROFILE 和 SUPPORT |
 
-请等到出现 **INSTALLATION COMPLETE**，不要只看到某一步 pip 成功就关闭窗口。
-第一次安装耗时主要由网络下载决定；模型测试也需要时间。
-脚本不会修改你已有的 suite2p、cellpose 或 base 环境。
+源码包内含 PROFILE 和 SUPPORT 的默认权重。Cellpose-SAM 的官方权重由安装器下载并核对 SHA256。CUDA 版默认使用 GPU 进行 Suite2p 配准和荧光提取。Suite2p 功能性 ROI 检测、基线和 OASIS 仍使用 CPU。
 
-如果想把环境放到其他盘：
+### 3. 启动
+
+双击解压目录下的 **Launch.cmd**。也可以在 Conda Prompt 中像启动 Suite2p 一样激活环境并运行：
 
 ```bat
-python install.py --device cuda --env-root "E:\TwoPhotonEnvs"
-```
-
-若已下载完全相同的官方 cpsam 权重，可避免再次联网下载：
-
-```bat
-python install.py --device cuda --cellpose-weights "E:\Models\cpsam"
-```
-
-该参数仍会校验文件，不接受同名但内容不匹配的权重。
-
-## 4. MATLAB 路径
-
-脚本自动从 PATH、Windows 注册表和默认安装目录查找 MATLAB。
-非标准路径可以直接指定：
-
-```bat
-python install.py --device cuda --matlab "D:\Applications\MATLAB_2025b\bin\matlab.exe"
-```
-
-也可在软件 **Settings → Models and environments → MATLAB executable** 中修改。
-没有自动找到 MATLAB 不影响 Python 环境的安装，但使用 FIG 导出 / MATLAB 配准前
-需要填写正确路径。软件不自动安装 MATLAB 或 MATLAB Runtime。
-
-## 5. 启动
-
-推荐直接双击仓库根目录的 **Launch.cmd**。
-
-也可以像启动 Suite2p 一样先激活环境，再输入命令：
-
-```bat
-conda activate D:\TwoPhotonStudio\.local\envs\gui
+conda activate "D:\TwoPhotonStudio-0.1.0\.local\envs\gui"
 twophoton-studio
 ```
 
-如果用了自定义 `--env-root`，把上面的激活路径改成该目录下的 `gui`。
+### 4. 验证安装
 
-安装完成后处理数据不需要持续联网，默认模型都已存到本地。
-目前未发布到 PyPI，所以不要使用 `pip install twophoton-studio` 代替本教程。
-
-## 6. 检查安装 / 故障排查
-
-在源码目录执行：
+在源码目录运行：
 
 ```bat
 python install.py --check
 ```
 
-报告保存在 `.local\doctor-report.json`，环境实际安装清单保存在
-`.local\core-installed.txt` 和 `.local\models-installed.txt`。
+自检会测试 GUI、Suite2p 和三个模型。CUDA 模式还会执行实际 GPU 运算。报告位于 `.local\doctor-report.json`，安装日志位于 `.local\install.log`。
 
-| 提示 | 处理方式 |
+### 进阶安装选项
+
+| 需求 | 在原安装命令末尾追加 |
 | --- | --- |
-| Conda was not found | 使用 Anaconda Prompt / Miniforge Prompt；检查 `conda --version` |
-| 网络超时 / 下载失败 | 确认官方站点可访问，修复网络后重跑原安装命令 |
-| SSL certificate verify failed | 更新 Conda/证书，或按单位网络要求配置可信 CA；不要关闭证书验证 |
-| pip dependency conflict | 保存完整输出，避免手动将不同环境混装；重跑安装脚本 |
-| CUDA unavailable / no kernel image | 更新显卡驱动，检查报告中的显卡能力；或重跑 `--device cpu` |
-| CUDA out of memory | 关闭占用 GPU 的程序，减少分析批量，必要时用 CPU |
-| WinError 112 / no space left | 更换 `--env-root` 或清理磁盘；模型和缓存仍位于源码目录的 .local |
-| MATLAB not found automatically | 在安装参数或 Settings 中填写 matlab.exe 完整路径 |
-| Refusing to modify an unmanaged environment | 选择新的环境目录，脚本不会覆盖你原有的 Conda 环境 |
+| 把两个 Conda 环境放到另一块盘 | `--env-root "E:\TwoPhotonEnvs"` |
+| 复用已下载的官方 Cellpose-SAM 权重 | `--cellpose-weights "E:\Models\cpsam"`，文件须与 `models.json` 的 SHA256 相同 |
+| 指定本机已安装的 MATLAB | `--matlab "D:\MATLAB\R2025b\bin\matlab.exe"` |
 
-安装失败可以重跑相同命令，已经创建且属于本仓库的环境会继续使用。
-中断的模型下载会重新开始；SHA256 不一致不会被当作安装成功。
-运行期间的分析错误仍在 GUI 中简要显示，并提供完整日志路径。
-旧版 Suite2p 导入时可能提示 `cellpose did not import`：它指的是 GUI 环境内的可选模块。
-本软件的 Cellpose-SAM 在独立 models 环境运行，安装检查会实际加载该模型验证。
-安装过程完整输出另存为 `.local\install.log`，方便排查安装失败。
+使用 `--env-root` 时，激活命令中的路径换为对应目录里的 `gui`。安装器下载的权重、日志和配置仍保存在源码目录的 `.local` 下。MATLAB 配准和可编辑 `.fig` 导出调用本机 MATLAB。也可以安装后在软件的 **Settings → Models and environments → MATLAB executable** 指定路径。
 
-## 7. 日常分析及文件位置
+### 从 0.0.1 升级
 
-- 默认帧率 23.2 Hz、tau 1 s；根据自己的实验修改。
-- 一次导入同一 FOV 的多个单通道、单平面 TIFF stacks。
-- 注册 / 可选去噪 → ROI 检测 / 手动复核 → Compute traces → 同步 MAT → 分析 / 导出。
-- CPU / GPU 注册和提取由 Settings 控制；功能性检测和 OASIS 等仍可能使用 CPU。
-- 改亮度、对比度仅影响显示。
-- 分析输出仍按照导入及输出目录设置保存，不写进 Conda 环境。
-- `.local` 存放本机环境、默认下载权重、配置、安装缓存和日志；
-  **它不是实验结果文件夹**，安装后不要随意删除。
-- GitHub 不提交 `.local`、个人设置、日志、TIFF、Fall.mat 或 session.npy。
+- **ZIP 安装**：把新版源码解压到一个新目录，在新目录运行上述安装命令。已有的 `cpsam` 可通过 `--cellpose-weights` 复用。
+- **Git 安装**：先确认工作目录内的修改已保存，在原源码目录运行以下命令，然后重跑原来的安装命令。之前指定过 `--env-root` 或 `--matlab` 的用户继续带上原参数。
 
-安装成功并关闭安装程序后，如果需要节省磁盘，可以删除
-`.local\pip-cache`、`.local\conda-pkgs` 和 `.local\tmp` 缓存/安装临时目录；
-不要删除 envs、models、runtime.json 或 launch.cmd。
+```bat
+git fetch --tags
+git switch --detach v0.1.0
+```
 
-## 8. 更新 / 分享
+旧分析可以用 **Open session** 打开原来的 `session.npy`，也可将它拖入软件。打开时需要能访问会话引用的原始 TIFF 和分析中间文件。迁移软件到另一块盘时，在目标路径重新安装 Conda 环境。
 
-本仓库已经包含默认 PROFILE / SUPPORT 权重。不要另从自己的分析目录复制整个环境。
-发布者上传本源码目录；使用者按上述命令独立安装。
-源码更新后，在原目录重跑安装命令。若要迁移到新路径，重新安装，不直接移动 Conda 目录。
+<a id="troubleshooting"></a>
 
-科学结果的可靠性需要用自己的标注/实验验证；安装测试只检验软件和模型能运行。
-详见 [验证记录](VALIDATION.md) 和 [依赖说明](docs/DEPENDENCIES.md)。
+### 安装遇到问题
 
+| 提示 | 排查方法 |
+| --- | --- |
+| 找不到 Conda 或 `install.py` | 使用 Conda Prompt，检查 `conda --version`，用 `dir install.py` 确认在解压后的源码根目录。 |
+| 下载超时 | 确认能访问 conda-forge、PyPI、PyTorch 和 Hugging Face，恢复网络后重跑原安装命令。已创建的环境和校验通过的权重会复用。 |
+| `CUDA unavailable` / `no kernel image` | 检查 NVIDIA 驱动和显卡兼容性。可改用 `python install.py --device cpu`。 |
+| `WinError 112` / 磁盘空间不足 | 确保源码所在盘有下载缓存空间，必要时通过 `--env-root` 把环境放到空间更大的盘。 |
+| `Refusing to modify an unmanaged environment` | 选择一个新环境目录，或使用默认的 `.local\envs`。 |
+| 旧版 Suite2p 提示 `cellpose did not import` | 这是 GUI 环境里的可选模块提示。实际 Cellpose-SAM 在 models 环境运行，以安装自检的模型结果为准。 |
+
+## 第一次分析
+
+在 **Settings** 设置实验帧率和 tau（默认 **23.2 Hz / 1 s**）。导入同一 FOV 的一个或多个单平面、单通道 TIFF，依次运行 **Register / Denoise → Detect / Merge ROIs → Compute traces**。手动编辑 ROI 后，先按 **Finish Add** 回到选择模式，再运行 **Compute traces**。可导出 **Fall.mat**，也可导入同步 MAT 来查看刺激区间和生成 trial 热图。
+
+有多个 FOV 时，打开 **Tools → Batch workflow → Batch analysis…**，每个 FOV 建一个 dataset group。也可以先用 **Start recording** 跑一次代表性数据，将成功的配准、检测、提取和导出步骤存为 JSON，再为多组数据重放。批处理会保存 `session.npy`、`Fall.mat`、逐组日志和汇总报告。每组自动识别结果仍需复核，刺激同步 MAT 按组单独导入。[批处理操作说明](app/Batch_workflow_help.txt)
+
+TwoPhoton Studio 采用 [GPL-3.0](LICENSE)。[依赖及版本](docs/DEPENDENCIES.md) · [第三方许可证和引用](THIRD_PARTY_NOTICES.md) · [验证记录](VALIDATION.md)

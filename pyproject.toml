@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "twophoton-studio"
-version = "0.0.1"
+version = "0.1.0"
 description = "Suite2p-based Windows workflow for two-photon calcium imaging"
 readme = "README.md"
 requires-python = ">=3.10,<3.11"

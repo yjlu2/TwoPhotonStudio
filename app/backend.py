@@ -334,10 +334,14 @@ def prepare(root, cfg, log=print):
 def summaries(movie):
     a = np.zeros(movie.shape[1:], 'float64')
     b = np.zeros_like(a)
-    for first in range(0, len(movie), 100):
-        v = np.asarray(movie[first:first+100], dtype='float64')
+    # Bound the float64 scratch buffer for large FOVs; never load the whole movie.
+    count=max(1,min(100,(64*2**20)//(int(np.prod(movie.shape[1:]))*8)))
+    for first in range(0, len(movie), count):
+        v = np.array(movie[first:first+count], dtype='float64',copy=True)
         a += v.sum(0)
-        b += (v*v).sum(0)
+        np.square(v,out=v)
+        b += v.sum(0)
+        del v
     mean = a/len(movie)
     return mean.astype('float32'), np.sqrt(np.maximum(0, b/len(movie)-mean**2)).astype('float32')
 
@@ -608,7 +612,8 @@ def export_mat(session, destination, replace=False, log=print):
     current = session['stat']
     if [s['roi_id'] for s in stat] != [s['roi_id'] for s in current]:
         raise ValueError('ROI identities changed. Recompute traces.')
-    arrays = {n:np.load(result/(n+'.npy')) for n in ('F','Fneu','Fc','F0','dff','spks','iscell')}
+    arrays = {n:np.load(result/(n+'.npy'),mmap_mode='r') for n in ('F','Fneu','Fc','F0','dff','spks','iscell')}
+    arrays['iscell']=np.array(arrays['iscell'],copy=True)
     for i,s in enumerate(stat):
         s['accepted'] = current[i]['accepted']
         s['reviewed'] = current[i]['reviewed']

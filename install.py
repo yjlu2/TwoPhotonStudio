@@ -78,7 +78,7 @@ def download_model(destination, local=None):
     else:
         for attempt in range(3):
             try:
-                request=urllib.request.Request(item['url'],headers={'User-Agent':'TwoPhotonStudio/0.0.1'})
+                request=urllib.request.Request(item['url'],headers={'User-Agent':'TwoPhotonStudio/0.1.0'})
                 with urllib.request.urlopen(request,timeout=120) as src,temp.open('wb') as dst:
                     received=0; last=0
                     while True:

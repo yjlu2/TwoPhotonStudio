@@ -2,116 +2,100 @@
 
 <img src="app/assets/twophoton-studio.png" width="96" alt="TwoPhoton Studio icon">
 
-A Windows desktop workflow for two-photon calcium imaging, built around Suite2p.
-**Source distribution 0.0.1**, based on the Studio 1.3.4 workflow.
-[中文安装教程](README_zh.md) · [Dependencies](docs/DEPENDENCIES.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+TwoPhoton Studio is a Windows application for two-photon calcium imaging. Version **0.1.0** adds workflow recording and batch analysis to the Suite2p-based pipeline. The GUI is in English.
 
-Supports multi-stack single-FOV TIFF import, registration, optional SUPPORT denoising,
-Suite2p / Cellpose-SAM / PROFILE ROI candidates, manual ROI review, neuropil correction,
-deconvolution, synchronization MAT files, trial-response heatmaps and MATLAB FIG export.
-The interface is in English.
+[中文安装教程](README_zh.md) · [Release notes](docs/releases/v0.1.0.md) · [Dependencies](docs/DEPENDENCIES.md)
 
-## Install on Windows x64
+## Local installation
 
-1. Install [Miniforge](https://github.com/conda-forge/miniforge#miniforge3), Miniconda or Anaconda.
-2. Download this repository using **Code → Download ZIP**, extract the complete folder
-   to a writable local directory such as `D:\TwoPhotonStudio`.
-3. Open **Miniforge Prompt / Anaconda Prompt**, change to the extracted directory:
-   ```bat
-   cd /d D:\TwoPhotonStudio
-   python install.py --device cuda
-   ```
-   No NVIDIA GPU, or prefer CPU?
-   ```bat
-   python install.py --device cpu
-   ```
-4. Wait for **INSTALLATION COMPLETE**. The first run downloads Python dependencies,
-   PyTorch and the 1.23 GB Cellpose-SAM model and executes model checks.
-5. Double-click `Launch.cmd`. Alternatively:
-   ```bat
-   conda activate D:\TwoPhotonStudio\.local\envs\gui
-   twophoton-studio
-   ```
+### System requirements
 
-Install from the source checkout, not `pip install twophoton-studio`: no PyPI release
-is claimed. The installer performs an editable local package installation for you.
-Do not move the checkout or its Conda environments after installation; install afresh
-in the desired destination.
+- Windows 10 or 11, 64-bit.
+- [Miniforge](https://github.com/conda-forge/miniforge#miniforge3), Miniconda, or Anaconda. Install one of these before continuing.
+- For GPU processing, an NVIDIA GPU and a driver that supports the bundled CUDA 12.8 PyTorch build. The installer uses prebuilt PyTorch wheels and needs no separate CUDA Toolkit. A CPU install is also available.
+- A writable local drive. Budget about 20 GB for a CUDA installation and its download caches, plus separate space for your imaging data and results.
+- Internet access for the first installation. Cellpose-SAM alone downloads about 1.23 GB. Installation time depends on network speed and model checks.
 
-To download using Git instead of a ZIP:
+### 1. Get the source
+
+Download **TwoPhotonStudio-0.1.0-source.zip** from the [v0.1.0 release page](https://github.com/yjlu2/TwoPhotonStudio/releases/tag/v0.1.0). Extract the full archive and place the extracted folder at `D:\TwoPhotonStudio-0.1.0`, or substitute your own local path in the commands below. `install.py`, `Launch.cmd` and `app` should be directly inside that folder.
+
+If Git is installed, you can get the same version in a **Miniforge Prompt** or **Anaconda Prompt**:
 
 ```bat
-git clone https://github.com/yjlu2/TwoPhotonStudio.git
-cd TwoPhotonStudio
+git clone --branch v0.1.0 https://github.com/yjlu2/TwoPhotonStudio.git D:\TwoPhotonStudio-0.1.0
+```
+
+### 2. Install with Conda
+
+Open **Miniforge Prompt** or **Anaconda Prompt**. Run:
+
+```bat
+conda --version
+cd /d "D:\TwoPhotonStudio-0.1.0"
 python install.py --device cuda
 ```
 
-### What is installed?
+For a machine without a compatible NVIDIA GPU, replace the final command with:
 
-- **gui**: Python 3.10, Suite2p 0.10.3, NumPy 1.x, PyQt5, TIFF/MAT/plot libraries.
-- **models**: Python 3.11, Suite2p 1.0.0.1, Cellpose 4.0.8 (Cellpose-SAM),
-  PyTorch 2.7.0, TorchVision 0.22.0, PROFILE and SUPPORT dependencies.
-- NVIDIA mode installs official **CUDA 12.8 PyTorch wheels**. A working NVIDIA driver
-  is required; a separate CUDA Toolkit is not required for these prebuilt wheels.
-- PROFILE m124/m110 checkpoints, matching presets, SUPPORT bs1 checkpoint and inference
-  code are included. Cellpose-SAM is downloaded from a pinned official Hugging Face
-  revision and verified by SHA256.
-
-The split preserves the legacy Suite2p API and avoids mixing NumPy 1.x/2.x and Qt versions.
-Keep the pinned versions rather than upgrading either environment in place.
-GPU Suite2p registration/extraction run in the models process; legacy functional detection,
-baseline correction and deconvolution remain CPU operations.
-
-### MATLAB
-
-MATLAB is assumed to be installed separately. Its executable is found via PATH,
-the Windows registry or standard install folders. Specify a custom installation:
 ```bat
-python install.py --device cuda --matlab "D:\MATLAB\R2025b\bin\matlab.exe"
+python install.py --device cpu
 ```
-You can also set **Settings → Models and environments → MATLAB executable**.
-FIG exports and MATLAB registration use MATLAB; the installer does not install MATLAB
-or MATLAB Runtime. The MATLAB registration implementation calls the bundled DFT routine.
 
-### Check / repair
+Wait for **INSTALLATION COMPLETE**. The installer creates two dedicated Conda prefixes and installs the checked-out source in editable mode. You can run it from the Conda base prompt without installing packages into base or creating the two prefixes yourself.
+
+| Environment | Main components |
+| --- | --- |
+| `.local\envs\gui` | Python 3.10, Suite2p 0.10.3, PyQt5, TIFF/MAT I/O and plotting |
+| `.local\envs\models` | Python 3.11, Suite2p 1.0.0.1, PyTorch 2.7, Cellpose-SAM 4.0.8, PROFILE and SUPPORT |
+
+The source comes with PROFILE and SUPPORT checkpoints. The installer downloads and verifies the official Cellpose-SAM checkpoint. GPU mode accelerates Suite2p registration and extraction. Functional sparse detection, baseline correction, and OASIS run on the CPU.
+
+### 3. Launch and verify
+
+Double-click **Launch.cmd**, or run these commands in the Conda prompt:
+
+```bat
+conda activate "D:\TwoPhotonStudio-0.1.0\.local\envs\gui"
+twophoton-studio
+```
+
+To repeat the installation checks from the source folder:
 
 ```bat
 python install.py --check
 ```
 
-Checks include dependency conflicts (`pip check` during installation), a headless GUI,
-Suite2p extraction and deconvolution, a real CUDA kernel in CUDA mode, and forward passes
-using all three model checkpoints. Details: `.local/doctor-report.json`.
-If installation fails, fix the indicated cause and rerun the **same installation command**;
-owned environments and checksum-verified weights are reused. Partial downloads are retried,
-never accepted as valid models. The installer refuses to modify unrelated existing environments.
+The check starts the GUI offscreen and runs small Suite2p and model tests, including a CUDA operation in GPU mode. The report is in `.local\doctor-report.json`. For troubleshooting, see `.local\install.log` and the [Chinese installation guide](README_zh.md#troubleshooting).
 
-The legacy Suite2p import may print `cellpose did not import`. This refers to its optional
-in-process anatomical module; TwoPhoton Studio runs Cellpose-SAM in the separate models
-environment, which is checked with an actual model inference.
+### Custom installation paths
 
-Use `--env-root "E:\TwoPhotonEnvs"` to put environments on another drive; source, models,
-logs and configuration stay in this checkout's `.local` directory.
-Keep at least 20 GB of free space for a CUDA installation and download caches; the exact
-size depends on package versions and Conda. This is a budget, not a measured requirement.
+- Put both Conda prefixes on a different drive by adding `--env-root "E:\TwoPhotonEnvs"` to your install command. The GUI prefix is then `E:\TwoPhotonEnvs\gui`. Models downloaded by the installer, logs and settings remain under `.local` in the source folder.
+- Use `--cellpose-weights "E:\Models\cpsam"` if you already have the exact official checkpoint listed in `models.json`.
+- Editable MATLAB `.fig` exports and MATLAB DFT registration use your installed MATLAB. If it is in a custom location, add `--matlab "D:\MATLAB\R2025b\bin\matlab.exe"` to the install command or set **MATLAB executable** in the GUI settings.
 
-See [Chinese guide](README_zh.md) for full troubleshooting and [validation](VALIDATION.md)
-for what has actually been tested.
+### Upgrade from 0.0.1
 
-## Use
+For a ZIP installation, extract 0.1.0 to a new folder and follow the install steps above. For a Git checkout with a clean working tree, run the following in the existing checkout and rerun your previous installation command. Include your previous `--env-root` and `--matlab` options if you used them.
 
-Import TIFF stacks from one FOV → Register / Denoise → Detect / Merge ROIs →
-review or manually add cells → Compute traces → import sync MAT → export / analyze.
-Defaults: **23.2 Hz**, **tau 1 s**. Input data must be single-plane, single-channel.
-Update frame rate and synchronization columns to match the experiment.
+```bat
+git fetch --tags
+git switch --detach v0.1.0
+```
 
-Only open trusted session NPY files and model checkpoints. Session files use Python object
-serialization. The installer verifies bundled/checkpoint checksums before checking models.
+Conda environments are tied to their installation paths. To move the software to another drive, extract or clone there and run the installer there.
+
+## First analysis
+
+1. In **Settings**, set the frame rate and tau for your recording. Defaults are **23.2 Hz** and **1 s**.
+2. Import one or more single-channel, single-plane TIFF stacks from the same FOV, then run **Register / Denoise**, **Detect / Merge ROIs**, and **Compute traces**.
+3. Review the ROIs. After manual editing, use **Finish Add** to exit Add mode and **Compute traces** to update your traces.
+4. Export **Fall.mat**. Import a sync MAT to display stimuli and calculate the trial response heatmap. Open a saved analysis by dragging its trusted `session.npy` into the window.
+
+To process several FOVs, open **Tools → Batch workflow → Batch analysis…** and add one dataset group per FOV. You can run from the current settings or record the successful registration, detection, extraction and export steps of a representative dataset and replay the saved JSON. Batch results include a session, `Fall.mat`, a review flag and per-dataset logs. Review the automatically detected ROIs and import each dataset's stimulus sync separately. [Batch workflow guide](app/Batch_workflow_help.txt)
+
+Open only trusted session NPY files and custom model checkpoints. Session files can contain serialized Python objects.
 
 ## License and citation
 
-TwoPhoton Studio code is **GPL-3.0-only**. Third-party code, models and MATLAB routines
-retain their own notices and licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Cite Suite2p, Cellpose-SAM, PROFILE, SUPPORT and the DFT registration algorithm when you use
-those methods. This project does not claim to be an official distribution of those projects.
-
+TwoPhoton Studio is released under [GPL-3.0](LICENSE). Cite the underlying methods you use. The [third-party notices](THIRD_PARTY_NOTICES.md) list their licenses and sources. [Validation record](VALIDATION.md)

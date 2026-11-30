@@ -28,7 +28,7 @@ SHA256 校验不受 Git 换行转换影响。修改随包第三方文件或模�
 
 ## 制作发行版
 
-1. 更新源码发行号、说明和测试记录；现有发行号为 0.0.1，GUI 功能版本为 1.3.4。
+1. 更新 pyproject.toml、app/__init__.py、GUI 的版本号、安装教程和发行说明。
 2. 运行安装自检与对应的回归验证，查看 GitHub Actions 结果。
 3. 运行 `python scripts/make_source_zip.py` 生成源码 ZIP 和 SHA256；升级版本时同步修改该脚本中的文件名。
 4. 在 GitHub Releases 创建对应版本的标签，上传 ZIP 和 SHA256 文件。

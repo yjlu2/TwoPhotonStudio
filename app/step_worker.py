@@ -1,15 +1,14 @@
 """Run analysis outside the GUI process so native calls and child models can stop."""
 import contextlib
-import ctypes
 import multiprocessing as mp
 from pathlib import Path
 import re
 import threading
 import traceback
-from ctypes import wintypes
 
 from PyQt5 import QtCore
 from error_catalog import error_summary, open_diagnostic_log, write_diagnostic_log
+from process_resources import ProcessJob
 
 
 class StepLog:
@@ -32,6 +31,9 @@ class StepLog:
     def temporary_tree(self, path, token):
         self.send('temporary_tree',(str(path),token))
 
+    def progress(self,value):
+        self.send('progress',value)
+
     def flush(self): pass
 
 
@@ -46,45 +48,12 @@ def run_task(task, pipe, start):
             log.send('error',traceback.format_exc())
 
 
-class ProcessJob:
-    def __init__(self, pid):
-        kernel=ctypes.WinDLL('kernel32',use_last_error=True)
-        signatures={
-            'CreateJobObjectW':([ctypes.c_void_p,wintypes.LPCWSTR],wintypes.HANDLE),
-            'OpenProcess':([wintypes.DWORD,wintypes.BOOL,wintypes.DWORD],wintypes.HANDLE),
-            'AssignProcessToJobObject':([wintypes.HANDLE,wintypes.HANDLE],wintypes.BOOL),
-            'TerminateJobObject':([wintypes.HANDLE,wintypes.UINT],wintypes.BOOL),
-            'CloseHandle':([wintypes.HANDLE],wintypes.BOOL),
-        }
-        for name,(args,result) in signatures.items():
-            fn=getattr(kernel,name); fn.argtypes=args; fn.restype=result
-        self.kernel=kernel
-        self.handle=kernel.CreateJobObjectW(None,None)
-        if not self.handle: raise ctypes.WinError(ctypes.get_last_error())
-        process=kernel.OpenProcess(0x0101,False,pid)
-        try:
-            if not process or not kernel.AssignProcessToJobObject(self.handle,process):
-                raise ctypes.WinError(ctypes.get_last_error())
-        except BaseException:
-            self.close()
-            raise
-        finally:
-            if process: kernel.CloseHandle(process)
-
-    def close(self):
-        if self.handle:
-            self.kernel.TerminateJobObject(self.handle,1)
-            self.kernel.CloseHandle(self.handle)
-            self.handle=None
-
-
-
-
 class Worker(QtCore.QThread):
     log=QtCore.pyqtSignal(str)
     done=QtCore.pyqtSignal(object)
     failed=QtCore.pyqtSignal(str,str)
     stopped=QtCore.pyqtSignal()
+    progress=QtCore.pyqtSignal(object)
 
     def __init__(self,task,log_path):
         super().__init__(); self.task=task; self.log_path=log_path
@@ -110,6 +79,7 @@ class Worker(QtCore.QThread):
                     if kind=='log': record(value); self.log.emit(value)
                     elif kind=='temporary': temporary.append(Path(value))
                     elif kind=='temporary_tree': temporary_trees.append(value)
+                    elif kind=='progress': self.progress.emit(value)
                     elif kind=='error': detail=value; break
                     elif kind=='done': finished=True; result=value; break
                 elif not process.is_alive(): break
@@ -119,11 +89,18 @@ class Worker(QtCore.QThread):
         except Exception:
             detail=traceback.format_exc()
         finally:
-            if process is not None and process.pid is not None:
-                if finished: process.join(timeout=1)
-                if job is not None: job.close()
-                elif process.is_alive(): process.terminate()
-                process.join()
+            try:
+                if process is not None and process.pid is not None:
+                    if finished: process.join(timeout=1)
+                    if job is not None: job.close()
+                    elif process.is_alive(): process.terminate()
+                    process.join(timeout=10)
+                    if process.is_alive():raise RuntimeError('Worker process-tree cleanup timed out.')
+                    process.close()
+            except Exception:
+                detail=(detail+'\n' if detail else '')+traceback.format_exc()
+            # Do not retain task arguments (ROI arrays/session snapshots) in an idle QThread.
+            self.task=None
             if reader is not None: reader.close()
             if writer is not None: writer.close()
             for path in temporary:

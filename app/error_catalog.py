@@ -24,6 +24,14 @@ def write_diagnostic_log(detail,path=None):
 # First matching rule wins. Specific cases precede broad exception categories.
 # code, level, title, signatures, cause, next action
 RULES=[
+ ('BATCH-02','Error','Worker cleanup incomplete',
+  ('worker process-tree cleanup',),
+  'The application could not verify that the dataset process tree has closed.',
+  'Processing is stopped to avoid starting another dataset while resources may still be occupied. Check the diagnostic log before retrying.'),
+ ('BATCH-01','Warning','Batch workflow needs attention',
+  ('batch workflow:',),
+  'The workflow or dataset list is incomplete, incompatible or currently being recorded.',
+  'Record Register, Detect, Compute traces and Export Fall.mat in order. Add named dataset groups, check their TIFF lists, and choose an existing output parent.'),
  ('OUT-01','Warning','Output location cannot be used',
   ('output relocation requires','unfinished output copy','output relocation cannot','output-copy checksum','structured object-array metadata'),
   'The selected output cannot be used safely for this session copy.',
@@ -49,7 +57,7 @@ RULES=[
   'An output, temporary or cache disk has insufficient free space.',
   'Free space on the affected disk or choose a different output folder.'),
  ('MEM-01','Error','Memory allocation failed',
-  ('memoryerror','bad allocation','unable to allocate','out of memory','paging file is too small','winerror 1455'),
+  ('memoryerror','bad allocation','unable to allocate','out of memory','memory allocation failed','paging file is too small','winerror 1455'),
   'The system or a model could not allocate memory; this message does not identify a specific device.',
   'Close memory-heavy programs. Check RAM, GPU memory and Windows paging-file space before retrying.'),
  ('IO-02','Error','File is in use',

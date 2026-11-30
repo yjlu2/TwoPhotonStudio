@@ -3,6 +3,14 @@ TwoPhoton Studio - common error reference
 Warning: fix inputs/settings and retry. Error: the current step failed.
 Full tracebacks are saved in diagnostic logs, not displayed in popups.
 
+Error [BATCH-02] Worker cleanup incomplete
+Reason: The application could not verify that the dataset process tree has closed.
+Next: Processing is stopped to avoid starting another dataset while resources may still be occupied. Check the diagnostic log before retrying.
+
+Warning [BATCH-01] Batch workflow needs attention
+Reason: The workflow or dataset list is incomplete, incompatible or currently being recorded.
+Next: Record Register, Detect, Compute traces and Export Fall.mat in order. Add named dataset groups, check their TIFF lists, and choose an existing output parent.
+
 Warning [OUT-01] Output location cannot be used
 Reason: The selected output cannot be used safely for this session copy.
 Next: Choose a new folder outside the current session. The original session is retained; check the log for copy details.

@@ -20,6 +20,7 @@ from display_contrast import ContrastDialog
 from step_worker import Worker, error_summary
 from error_catalog import write_diagnostic_log
 from copyable_paths import PathTable, PathList
+from workflow_recipe import WorkflowRecorder
 
 pg.setConfigOptions(imageAxisOrder='row-major', antialias=False)
 
@@ -168,9 +169,10 @@ class HeatmapWindow(Q.QDialog):
 
 class Studio(Q.QMainWindow):
     def __init__(self):
-        super().__init__(); self.setWindowTitle('TwoPhoton Studio 1.3.4 | Suite2p workflow'); self.resize(1500,960)
+        super().__init__(); self.setWindowTitle('TwoPhoton Studio 0.1.0 | Suite2p workflow'); self.resize(1500,960)
         self.display_levels={}; self.contrast_dialog=None
         self.cfg=B.defaults(); self.session=dict(root='',ops_file='',stat=[],result='',frame_times=None)
+        self.workflow_recorder=WorkflowRecorder();self.last_workflow=None
         self.setAcceptDrops(True)
         self.worker=None; self.dirty=True; self.selected=-1; self.traces={}; self.adding=False; self.polygon=[]; self.pending=0
         self.roi_revision=0; self.mean=None; self.movie=None; self.valid_area=None; self.valid_bounds=None; self.controls=[]
@@ -230,6 +232,19 @@ class Studio(Q.QMainWindow):
             action=tools.addAction(title)
             action.triggered.connect(lambda checked=False,fn=fn:self.guard(fn))
             self.controls.append(action)
+        workflow_menu=tools.addMenu('Batch workflow')
+        self.record_start_action=workflow_menu.addAction('Start recording')
+        self.record_stop_action=workflow_menu.addAction('Stop recording and save...')
+        self.record_discard_action=workflow_menu.addAction('Discard recording')
+        workflow_menu.addSeparator()
+        self.batch_action=workflow_menu.addAction('Batch analysis...')
+        for action,fn in [(self.record_start_action,self.start_workflow_recording),
+                          (self.record_stop_action,self.stop_workflow_recording),
+                          (self.record_discard_action,self.discard_workflow_recording),
+                          (self.batch_action,self.open_batch_workflow)]:
+            action.triggered.connect(lambda checked=False,fn=fn:self.guard(fn))
+            self.controls.append(action)
+        self.update_workflow_actions()
         self.button(wl,'dF/F trace heatmap',self.show_trace_heatmap)
         row=Q.QHBoxLayout(); wl.addLayout(row); self.button(row,'4  Export Fall.mat',self.export); self.button(row,'Import sync MAT',self.import_times)
         self.trial_analysis_button=self.button(wl,'5  Trial response heatmap',self.analyze_trials)
@@ -239,15 +254,17 @@ class Studio(Q.QMainWindow):
         self.table=Q.QTableWidget(0,4); self.table.setHorizontalHeaderLabels(['ID','Source','Class','P(cell)'])
         self.table.setSelectionBehavior(Q.QAbstractItemView.SelectRows); self.table.setSelectionMode(Q.QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(Q.QAbstractItemView.NoEditTriggers); self.table.cellClicked.connect(self.select_row); sl.addWidget(self.table,1)
+        self.table.installEventFilter(self); self.table.viewport().installEventFilter(self)
         row=Q.QHBoxLayout(); sl.addLayout(row); self.button(row,'Mark cell',lambda:self.label(True)); self.button(row,'Mark not cell',lambda:self.label(False))
         row=Q.QHBoxLayout(); sl.addLayout(row); self.button(row,'Delete selected ROIs',self.delete); self.button(row,'Undo delete',self.undo_delete)
         self.button(sl,'Start manual Add',self.start_add)
         row=Q.QHBoxLayout(); sl.addLayout(row)
         self.shape=Q.QComboBox(); self.shape.addItems(['Circle','Polygon (right-click, auto-close)']); row.addWidget(self.shape); self.controls.append(self.shape)
-        self.shape.setToolTip('Polygon: hold the right mouse button and trace the cell boundary; release to close and add the ROI.')
+        self.shape.setToolTip('Polygon: right-click to start, move around the cell, then return to the start or right-click again to close. Esc cancels.')
         row.addWidget(Q.QLabel('Radius')); self.radius=Q.QDoubleSpinBox(); self.radius.setRange(1,100); self.radius.setValue(6); row.addWidget(self.radius); self.controls.append(self.radius)
-        self.button(sl,'Finish Add + Compute',self.finish_add)
-        hint=Q.QLabel('Ctrl / Shift selects multiple rows. Delete removes selected ROIs; Undo delete restores them. Add collects masks; Finish Add computes traces.'); hint.setWordWrap(True); sl.addWidget(hint)
+        self.finish_add_button=self.button(sl,'Finish Add',self.finish_add)
+        self.finish_add_button.setToolTip('Exit manual Add without computing traces. Select or delete ROIs, then use Compute traces in Workflow.')
+        hint=Q.QLabel('Ctrl / Shift selects multiple rows. Delete removes selected ROIs; Undo delete restores them. Finish Add returns to ROI selection. Compute traces in Workflow after editing.'); hint.setWordWrap(True); sl.addWidget(hint)
 
         self.source_widget=Q.QWidget(); source_layout=Q.QVBoxLayout(self.source_widget); source_layout.setContentsMargins(6,6,6,6)
         self.left_tabs.addTab(self.source_widget,'Sources')
@@ -263,7 +280,7 @@ class Studio(Q.QMainWindow):
         logbar.addWidget(Q.QLabel('Processing log'),1)
         self.stop_button=Q.QPushButton('Stop'); self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_step); logbar.addWidget(self.stop_button)
-        self.log=Q.QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMinimumHeight(110); self.log.setMaximumHeight(180); ll.addWidget(self.log)
+        self.log=Q.QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(2000); self.log.setMinimumHeight(110); self.log.setMaximumHeight(180); ll.addWidget(self.log)
         self.device_label=Q.QLabel('Suite2p: GPU requested | Neural models: CUDA requested'); self.device_label.setWordWrap(True); ll.addWidget(self.device_label)
         self.elapsed_label=Q.QLabel('Ready'); ll.addWidget(self.elapsed_label)
         self.progress=Q.QProgressBar(); self.progress.setRange(0,1); self.progress.setValue(0); self.progress.setMaximumHeight(18); ll.addWidget(self.progress)
@@ -383,6 +400,60 @@ class Studio(Q.QMainWindow):
             try: path=write_diagnostic_log(detail,path)
             except OSError: path=None
             self.error(error_summary(detail),str(path) if path else '')
+    def update_workflow_actions(self):
+        active=self.workflow_recorder.active
+        busy=getattr(self,'processing_busy',False) or bool(self.worker and self.worker.isRunning())
+        self.record_start_action.setEnabled(not busy and not active)
+        self.record_stop_action.setEnabled(not busy and active)
+        self.record_discard_action.setEnabled(not busy and active)
+        self.batch_action.setEnabled(not busy and not active)
+    def start_workflow_recording(self):
+        if self.worker and self.worker.isRunning():raise ValueError('Wait for processing before recording a workflow.')
+        if self.adding:raise ValueError('Finish manual Add before recording a workflow.')
+        self.workflow_recorder.start()
+        self.setWindowTitle('TwoPhoton Studio | Recording workflow')
+        self.update_workflow_actions()
+        self.banner.setText('Recording workflow. Import a sample and complete Register, Detect, Compute traces and Export Fall.mat.')
+        self.log.appendPlainText('Workflow recording started. Manual ROI coordinates and cell labels are not replayed.')
+    def stop_workflow_recording(self):
+        recipe=self.workflow_recorder.build()
+        path,_=Q.QFileDialog.getSaveFileName(self,'Save recorded workflow',
+                           'workflow_'+time.strftime('%Y%m%d-%H%M')+'.json','Workflow JSON (*.json)')
+        if not path:return
+        from workflow_recipe import save_json
+        if not Path(path).suffix:path+='.json'
+        save_json(path,recipe)
+        self.workflow_recorder.active=False;self.last_workflow=recipe
+        prefs=QtCore.QSettings(str(B.STATE/'preferences.ini'),QtCore.QSettings.IniFormat)
+        prefs.setValue('batch/last_workflow',path);prefs.sync()
+        self.setWindowTitle('TwoPhoton Studio 0.1.0 | Suite2p workflow')
+        self.update_workflow_actions()
+        self.banner.setText('Workflow saved. Open Tools > Batch workflow > Batch analysis to assign other datasets.')
+        self.log.appendPlainText('Recorded workflow: '+path)
+    def discard_workflow_recording(self):
+        self.workflow_recorder.active=False;self.update_workflow_actions()
+        self.setWindowTitle('TwoPhoton Studio 0.1.0 | Suite2p workflow')
+        self.banner.setText('Workflow recording discarded.')
+    def open_batch_workflow(self):
+        if self.worker and self.worker.isRunning():return
+        if self.workflow_recorder.active:raise ValueError('Batch workflow: finish or discard the current recording first.')
+        from batch_dialog import BatchDialog
+        from workflow_recipe import validate_recipe
+        recipe=self.last_workflow
+        if recipe is None:
+            prefs=QtCore.QSettings(str(B.STATE/'preferences.ini'),QtCore.QSettings.IniFormat)
+            path=prefs.value('batch/last_workflow','',type=str)
+            if path and Path(path).is_file():recipe=validate_recipe(json.loads(Path(path).read_text(encoding='utf-8-sig')))
+        dialog=BatchDialog(self,ImportStacksDialog,recipe)
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose,True)
+        self.analysis_windows.append(dialog);dialog.show()
+        dialog.finished.connect(lambda _:self.analysis_windows.remove(dialog) if dialog in self.analysis_windows else None)
+    def workflow_step_done(self,value,done,event):
+        done(value)
+        self.workflow_recorder.commit(event)
+        if event and self.workflow_recorder.active:
+            self.log.appendPlainText('Workflow recorded: '+event['kind'])
+
     def step_log_path(self):
         return B.STATE/'logs'/(time.strftime('%Y%m%d-%H%M%S')+'_'+uuid.uuid4().hex[:8]+'.log')
     def error(self,message,path=''):
@@ -408,10 +479,12 @@ class Studio(Q.QMainWindow):
         close.clicked.connect(box.accept); buttons.addWidget(close)
         box.exec_()
     def busy(self,value):
+        self.processing_busy=value
         for c in self.controls: c.setEnabled(not value)
         self.stop_button.setEnabled(value)
         self.table.setEnabled(not value); self.progress.setRange(0,0 if value else 1)
         if not value: self.progress.setValue(1)
+        self.update_workflow_actions()
     def stop_step(self):
         if self.worker is None or not self.worker.isRunning(): return
         self.worker.cancel.set(); self.stop_button.setEnabled(False)
@@ -421,15 +494,18 @@ class Studio(Q.QMainWindow):
         self.log.appendPlainText('Stopped. Log: '+str(self.worker.log_path))
     def run(self,task,done):
         if self.worker and self.worker.isRunning(): return
+        if self.worker is not None:self.worker.deleteLater()
+        event=self.workflow_recorder.describe_task(task,replace=self.replace_detector.isChecked())
         path=self.step_log_path()
         self.started=time.perf_counter(); self.stage_timer.start(500)
         self.worker=Worker(task,path); self.worker.log.connect(self.log_line)
         self.worker.failed.connect(self.error); self.worker.stopped.connect(self.step_stopped)
-        self.worker.done.connect(lambda v:self.guard(lambda:done(v)))
+        self.worker.done.connect(lambda v:self.guard(lambda:self.workflow_step_done(v,done,event)))
         self.worker.finished.connect(self.stage_finished)
-        self.busy(True); self.worker.start()
+        self.busy(True); self.worker.start(); self.update_workflow_actions()
     def log_line(self,text):
-        self.log.appendPlainText(text)
+        # The complete message is already on disk; bound the viewer's text memory.
+        self.log.appendPlainText(text if len(text)<=16000 else text[:16000]+'\n[Long message truncated in viewer; see diagnostic log.]')
         if 'DEVICE:' in text: self.device_label.setText(text)
     def update_elapsed(self):
         self.elapsed_label.setText(f'Elapsed: {time.perf_counter()-self.started:.1f} s')
@@ -538,7 +614,7 @@ class Studio(Q.QMainWindow):
         if self.adding or getattr(self,'area_dialog',None) is not None:
             raise ValueError('Finish manual Add or close Edit area before changing the output folder.')
         preferences=QtCore.QSettings(str(B.STATE/'preferences.ini'),QtCore.QSettings.IniFormat)
-        previous=preferences.value('import/last_output_parent',str(Path.home()),type=str)
+        previous=preferences.value('import/last_output_parent',str(B.HERE),type=str)
         current=Path(self.session['root']).resolve() if self.session.get('root') else None
         initial=str(current.parent) if current else previous
         parent=Q.QFileDialog.getExistingDirectory(self,'Select new output parent folder',initial)
@@ -666,6 +742,7 @@ class Studio(Q.QMainWindow):
             self.log.appendPlainText('Original analysis snapshot: '+str(destination/'parent_session.npy'))
         self.run(partial(create_extended_session,snapshot,config,dirty,combined,str(destination)),done)
     def activate_imported_session(self,root,meta):
+        self.workflow_recorder.commit(dict(kind='new_import'))
         self.session=dict(root=root,ops_file='',stat=[],result='',frame_times=None,sync=None)
         self.undo_rois=None; self.edge_cache={}; self.update_sources()
         self.adding=False; self.polygon=[]; self.polyline.setData([],[])
@@ -721,7 +798,7 @@ class Studio(Q.QMainWindow):
         for plot in self.trace_widgets: plot.clear()
     def calculate(self):
         self.require_prepared()
-        if self.adding: raise ValueError('Use Finish Add + Compute.')
+        if self.adding: raise ValueError('Finish Add first, then click Compute traces in Workflow.')
         cfg=self.config(); stat=copy.deepcopy(self.session['stat'])
         if self.session.get('frame_times') is not None:
             meta=json.loads((Path(self.session['root'])/'source.json').read_text(encoding='utf-8'))
@@ -752,6 +829,7 @@ class Studio(Q.QMainWindow):
     def load_traces(self):
         self.traces={n:np.load(Path(self.session['result'])/(n+'.npy'),mmap_mode='r') for n in ('F','Fneu','Fc','spks','dff')}
     def import_label_mask(self):
+        self.workflow_recorder.note('Imported label masks are specimen-specific and are not replayed.')
         self.require_prepared()
         path,_=Q.QFileDialog.getOpenFileName(self,'Import integer ROI label mask','','ROI masks (*.tif *.tiff *.npy *.npz)')
         if not path: return
@@ -1016,6 +1094,7 @@ class Studio(Q.QMainWindow):
             top,bottom,left,right=[f.value() for f in fields]; bounds=[top,h-bottom,left,w-right]
             try: updated=B.set_valid_bounds(ops_path,bounds,mode[0])
             except Exception as exc: Q.QMessageBox.warning(dialog,'Invalid area',str(exc)); return
+            self.workflow_recorder.note('Manual valid-area changes are not replayed; each dataset uses its automatic valid area.')
             self.valid_bounds=tuple(bounds); self.valid_area=B.valid_mask(updated)
             self.invalidate(); self.render()
             self.log.appendPlainText(f'Valid area updated ({mode[0]}): y=[{top},{h-bottom}), x=[{left},{w-right}). Recompute traces; rerun detection to recover previously excluded ROIs.')
@@ -1043,6 +1122,13 @@ class Studio(Q.QMainWindow):
     def select_row(self,row,col):
         self.selected=self.table.item(row,0).data(QtCore.Qt.UserRole); self.render(); self.plot_trace()
     def eventFilter(self,watched,event):
+        if hasattr(self,'table') and watched in (self.table,self.table.viewport()):
+            if event.type() in (QtCore.QEvent.ShortcutOverride,QtCore.QEvent.KeyPress) and event.key()==QtCore.Qt.Key_Delete and event.modifiers()==QtCore.Qt.NoModifier:
+                # QTableWidget consumes Delete shortcut overrides. Handle it here
+                # once, using the same focus/drawing/processing guards as the FOV.
+                if event.type()==QtCore.QEvent.KeyPress and not event.isAutoRepeat():
+                    self.guard(self.delete_from_keyboard)
+                event.accept(); return True
         if hasattr(self,'graphics') and watched is self.graphics.viewport() and event.type()==QtCore.QEvent.Resize:
             self.place_fit_fov_button()
         if hasattr(self,'graphics') and watched in (self.graphics,self.graphics.viewport()):
@@ -1155,7 +1241,8 @@ class Studio(Q.QMainWindow):
                 continue
             i=ids[row]
             if not n:
-                plot.setTitle(f'ROI {i+1}: pending. Finish Add or run step 3.')
+                next_step='Finish Add, then use Workflow > Compute traces.' if self.adding else 'Use Workflow > Compute traces.'
+                plot.setTitle(f'ROI {i+1}: pending. '+next_step)
                 continue
             for name,(check,color) in self.trace_checks.items():
                 if not check.isChecked(): continue
@@ -1171,6 +1258,7 @@ class Studio(Q.QMainWindow):
             self.trace_plot.setXRange(float(t[0]),float(t[-1]),padding=0)
     def label(self,value):
         if self.selected<0: return
+        self.workflow_recorder.note('Manual Cell / Not cell decisions are not replayed.')
         self.session['stat'][self.selected].update(accepted=value,reviewed=True); self.refresh()
     def delete_from_keyboard(self):
         if self.worker and self.worker.isRunning(): return
@@ -1195,18 +1283,21 @@ class Studio(Q.QMainWindow):
         self.delete_indices(ids,f'Deleted {len(ids)} ROIs.')
     def delete_indices(self,ids,message):
         ids=sorted(set(ids),reverse=True)
+        self.workflow_recorder.note('Manual ROI deletions are not replayed.')
         self.undo_rois=copy.deepcopy(self.session['stat'])
         for i in ids: del self.session['stat'][i]
         self.selected=-1; self.invalidate(); self.refresh()
-        next_step=' Continue adding; Finish Add + Compute updates traces.' if self.adding else ' Recompute traces to update neuropil.'
+        next_step=' Continue adding or use Finish Add to select ROIs. Compute traces later in Workflow.' if self.adding else ' Recompute traces to update neuropil.'
         self.banner.setText(message+' Undo is available.'+next_step)
     def undo_delete(self):
         if self.undo_rois is None: return
         self.session['stat']=self.undo_rois; self.undo_rois=None; self.selected=-1; self.invalidate(); self.refresh()
-        self.banner.setText('ROI deletion undone.'+(' Continue adding; Finish Add + Compute updates traces.' if self.adding else ' Recompute traces to update neuropil.'))
+        self.banner.setText('ROI deletion undone.'+(' Continue adding or use Finish Add to select ROIs. Compute traces later in Workflow.' if self.adding else ' Recompute traces to update neuropil.'))
     def start_add(self):
         self.require_prepared(); self.adding=True; self.pending=0; self.polygon=[]
-        self.banner.setText('ADD MODE: Polygon = right-click once, move around the cell, return to the start to auto-close. Esc cancels. Finish Add + Compute extracts traces.')
+        self.freehand_drawing=False; self.freehand_left_start=False
+        self.polyline.setData([],[]); self.closure_ring.clear()
+        self.banner.setText('ADD MODE: Polygon = right-click once, move around the cell, return to the start to auto-close. Esc cancels. Finish Add returns to ROI selection; compute traces later in Workflow.')
     def add_mask(self,mask):
         ops=np.load(self.session['ops_file'],allow_pickle=True).item()
         if np.any(mask&~B.valid_mask(ops)): raise ValueError('ROI crosses the common valid registration area.')
@@ -1215,6 +1306,7 @@ class Studio(Q.QMainWindow):
         s=dict(ypix=y,xpix=x,lam=np.ones(len(y),'float32'),source='manual',roi_id=uuid.uuid4().hex[:12],accepted=True,reviewed=True,probability=np.nan)
         merged,ignored=B.merge_candidates(self.session['stat'],[s],self.mean.shape[1],self.cfg['merge_iou'])
         if ignored: raise ValueError('Strong overlap with an existing ROI. Check for duplicates.')
+        self.workflow_recorder.note('Manual ROI additions are not replayed.')
         self.session['stat']=merged; self.selected=len(merged)-1; self.pending+=1; self.invalidate(); self.refresh()
     def finish_polygon(self):
         if not self.adding or len(self.polygon)<3: raise ValueError('Select at least three vertices in Add mode.')
@@ -1225,8 +1317,20 @@ class Studio(Q.QMainWindow):
         self.add_mask(Polygon(boundary).contains_points(np.column_stack([xx.ravel()+.5,yy.ravel()+.5])).reshape(self.mean.shape))
         self.polygon=[]; self.polyline.setData([],[])
     def finish_add(self):
-        if self.polygon: self.finish_polygon()
-        self.adding=False; self.calculate()
+        if not self.adding or self.worker and self.worker.isRunning(): return
+        try:
+            # Preserve the existing action of closing a usable pending outline.
+            if len(self.polygon)>=3: self.finish_polygon()
+        finally:
+            # Even an invalid outline must not leave Delete blocked by drawing state.
+            unfinished=bool(self.polygon)
+            self.adding=False; self.freehand_drawing=False; self.freehand_left_start=False
+            self.polygon=[]; self.pending=0; self.polyline.setData([],[]); self.closure_ring.clear()
+            message='Add mode finished. Select ROIs in the FOV or table; Delete and Undo are available.'
+            if unfinished: message+=' Unfinished outline discarded.'
+            message+=(' Use Workflow > Compute traces when editing is complete.' if self.dirty else ' Existing traces retained.')
+            self.banner.setText(message)
+            self.graphics.setFocus(QtCore.Qt.OtherFocusReason); self.plot_trace()
     def save_session(self):
         if not self.session['root']: return
         path,_=Q.QFileDialog.getSaveFileName(self,'Save session',str(Path(self.session['root'])/'session.npy'),'Session (*.npy)')
@@ -1268,6 +1372,9 @@ class Studio(Q.QMainWindow):
         if self.session['ops_file']: self.load_movie()
         if not self.dirty and self.session['result']: self.load_traces()
         self.refresh(); self.banner.setText('Session loaded.')
+        if self.workflow_recorder.active:
+            self.workflow_recorder.commit(dict(kind='new_import'))
+            self.log.appendPlainText('Workflow recording reset for the loaded session. Record registration and the following automatic steps.')
     def import_times(self):
         if not self.session['root']: raise ValueError('Import images first.')
         paths,_=Q.QFileDialog.getOpenFileNames(self,'Select synchronization MAT file(s)', '', 'MAT synchronization (*.mat)')
@@ -1276,6 +1383,7 @@ class Studio(Q.QMainWindow):
             sync=B.read_sync_files(paths,source,self.config())
             self.session['frame_times']=B.validate_times(sync['frame_times'],source,self.config())
             self.session['sync']=sync
+            self.workflow_recorder.note('Synchronization import and stimulus analyses are not included in this automatic batch recipe.')
             threshold_text=f'frame threshold {sync.get("frame_threshold",float("nan")):.4g} V, stimulus threshold {sync.get("stim_threshold",float("nan")):.4g} V, 10 ms debounce'
             terminal='; terminal frame pulse removed' if sync.get('trimmed_terminal_frame') else ''
             observed=len(sync['frame_ttl_samples']); expected=len(sync['frame_times'])
@@ -1320,8 +1428,7 @@ class Studio(Q.QMainWindow):
         def done(paths):
             self.log.appendPlainText('Selected ROI export:\n'+'\n'.join(paths.values()))
             self.banner.setText(f'{len(indices)} ROI(s) exported: MAT, editable trace FIG, trace PNG/PDF, and registered-mean mask PNG/PDF.')
-        export_session=dict(self.session,cfg=self.config())
-        self.run(partial(B.export_selected_rois,export_session,indices,path,names,normalized,show_stim,percentile),done)
+        self.run(partial(B.export_selected_rois,self.session,indices,path,names,normalized,show_stim,percentile),done)
     def analyze_trials(self):
         if self.dirty or not self.session.get('result'): raise ValueError('Compute traces for the current ROI set first.')
         if not self.session.get('sync'): raise ValueError('Import synchronization MAT before trial analysis.')
