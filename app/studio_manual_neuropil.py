@@ -9,7 +9,7 @@ import h5py
 from scipy.io import savemat
 from scipy.stats import skew
 
-def reextract_manual_neuropil(result, fall2, destination, matlab, log=print):
+def reextract_manual_neuropil(result, fall2, destination, matlab, log=print, session=None):
     from suite2p.extraction.extract import extract_traces_from_masks
     from suite2p.extraction.masks import create_cell_mask
     from suite2p.extraction import dcnv
@@ -17,8 +17,11 @@ def reextract_manual_neuropil(result, fall2, destination, matlab, log=print):
     if destination.exists():
         raise ValueError('Choose a new result directory.')
     ops = np.load(result/'ops.npy', allow_pickle=True).item()
-    stat = copy.deepcopy(np.load(result/'stat.npy', allow_pickle=True))
-    arrays = {n: np.load(result/(n+'.npy')).copy() for n in ('F','Fneu','Fc','F0','dff','spks','iscell')}
+    from trace_selection import select_trace_rows,load_trace_arrays,take_trace_rows
+    if session is None:session=dict(result=str(result),stat=list(np.load(result/'stat.npy',allow_pickle=True)))
+    stat,source_rows,extracted=select_trace_rows(session); stat=copy.deepcopy(stat)
+    source_arrays=load_trace_arrays(result,('F','Fneu','Fc','F0','dff','spks','iscell'),len(extracted))
+    arrays={name:np.array(take_trace_rows(value,source_rows),copy=True) for name,value in source_arrays.items()}
     def readtext(f, obj):
         return ''.join(chr(int(c)) for c in np.asarray(obj).ravel())
     with h5py.File(fall2, 'r') as f:

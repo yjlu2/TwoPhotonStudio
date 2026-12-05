@@ -152,6 +152,10 @@ RULES=[
   ('nan or inf','nonfinite','no intensity variation','heatmap values and time axis'),
   'The source contains nonfinite values, no intensity variation or inconsistent signal dimensions.',
   'Inspect the source movie and signal arrays. Correct invalid input before analysis.'),
+ ('FLOW-03','Warning','Selected settings differ from completed preparation',
+  ('prepared settings mismatch:',),
+  'The selected options differ from the settings used to create the existing registered movie.',
+  'Choose Tools > Use existing registration settings to keep the movie and continue. Run step 1 only to apply a new registration or denoising setup.'),
  ('FLOW-01','Warning','Traces need recomputing',
   ('compute traces','recompute traces','roi identities changed','no rois are marked as cells','detect or add rois first','select valid roi','select a valid roi','select one or more rois','select an roi'),
   'The selected ROI set or trace results are not ready for this action.',
@@ -176,6 +180,10 @@ def diagnose_error(detail):
 def error_summary(detail):
     if str(detail).startswith(('Error [','Warning [')): return str(detail)
     info=diagnose_error(detail)
+    marker='Prepared settings mismatch:\n'
+    if info['code']=='FLOW-03' and marker in str(detail):
+        changes=str(detail).rsplit(marker,1)[1].strip()
+        return f"Warning [FLOW-03] {info['title']}\n\nReason: {info['cause']}\n{changes}\n\nNext: {info['action']}"
     return f"{info['level']} [{info['code']}] {info['title']}\n\nReason: {info['cause']}\n\nNext: {info['action']}"
 
 

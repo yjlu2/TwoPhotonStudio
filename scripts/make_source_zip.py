@@ -8,7 +8,7 @@ ROOT=Path(__file__).resolve().parents[1]
 OMIT={'.git','.local','__pycache__','dist','build','.pytest_cache'}
 
 def main():
-    destination=ROOT/'dist/TwoPhotonStudio-0.1.0-source.zip'
+    destination=ROOT/'dist/TwoPhotonStudio-0.2.0-source.zip'
     destination.parent.mkdir(exist_ok=True)
     count=0
     with zipfile.ZipFile(destination,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as archive:

@@ -54,6 +54,12 @@ def main(base):
     B.export_mat(session,base/'Fall.mat'); mat=loadmat(base/'Fall.mat')
     assert mat['F'].shape==(2,n) and mat['frameMap'][120,1]==2
     np.testing.assert_array_equal(mat['F'],F)
+    # A curated subset must export the original fluorescence, using stable ROI IDs.
+    curated=dict(session,stat=[dict(saved[1],accepted=False)])
+    B.export_mat(curated,base/'CuratedFall.mat')
+    exported=loadmat(base/'CuratedFall.mat',simplify_cells=True)
+    np.testing.assert_array_equal(exported['F'],F[1])
+    assert exported['iscell'][0]==0 and exported['provenance']['source_roi_rows']==2
     # Added ROI changes shared neuropil; all three rows must be freshly extracted.
     y,x=cells[2]; ys,xs=np.where((yy-y)**2+(xx-x)**2<=16)
     added=dict(ypix=ys,xpix=xs,lam=np.ones(len(ys),'float32'),source='manual',roi_id='test2',accepted=True,reviewed=True)

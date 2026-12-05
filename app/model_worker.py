@@ -1,6 +1,7 @@
 """Runs only inside the selected model's own installed Python environment."""
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 import numpy as np
 
@@ -45,6 +46,21 @@ def support(job):
                     print(f'SUPPORT {t+1}/{n} ({device})', flush=True)
     out.flush()
 
+@contextmanager
+def projection_arrays(job):
+    """Keep input/output images disk-backed and release file handles on failure."""
+    images=np.load(job['input'],mmap_mode='r');masks=None
+    try:
+        if images.ndim!=3 or not all(images.shape):
+            raise ValueError('Expected a nonempty stack of 2D detection projections.')
+        masks=np.lib.format.open_memmap(job['output'],mode='w+',dtype='int32',shape=images.shape)
+        yield images,masks
+        masks.flush()
+    finally:
+        if masks is not None:masks._mmap.close()
+        images._mmap.close()
+
+
 def cellpose(job):
     import torch
     from cellpose import models
@@ -55,30 +71,42 @@ def cellpose(job):
     model=models.CellposeModel(gpu=cfg['device']=='cuda' and torch.cuda.is_available(),
                               pretrained_model=str(checkpoint))
     print('DEVICE: Cellpose / '+str(model.device),flush=True)
-    images=np.load(job['input'])
-    masks=[]
-    for i,img in enumerate(images):
-        result=model.eval(img, diameter=cfg['diameter'], channels=[0,0])
-        masks.append(result[0])
-        print(f'Cellpose projection {i+1}/{len(images)}',flush=True)
-    np.save(job['output'],np.asarray(masks,dtype='int32'))
+    with projection_arrays(job) as (images,masks):
+        for i in range(len(images)):
+            print(f'Cellpose projection {i+1}/{len(images)}: running',flush=True)
+            img=np.array(images[i],dtype='float32',copy=True)
+            result=model.eval(img, diameter=cfg['diameter'], channels=[0,0])
+            masks[i]=result[0]
+            del result,img
+            print(f'Cellpose projection {i+1}/{len(images)}: complete',flush=True)
 
 def profile(job):
     cfg=job['cfg']
     from profile_config import resolve_profile_config
     c=resolve_profile_config(cfg)
     sys.path.insert(0,cfg['profile_root'])
-    from profile_inference.inference import ModelConfig, predict_vector_field, vector_field_to_mask
+    from profile_inference.inference import ModelConfig, build_model, normalize_image, vector_field_to_mask
     import torch
-    print('DEVICE: PROFILE / '+cfg['device']+(' / '+torch.cuda.get_device_name(0) if cfg['device']=='cuda' and torch.cuda.is_available() else ''),flush=True)
+    device=torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if cfg['device']=='auto' else cfg['device'])
+    print('DEVICE: PROFILE / '+str(device)+(' / '+torch.cuda.get_device_name(device) if device.type=='cuda' and torch.cuda.is_available() else ''),flush=True)
     print(f"PROFILE config: {cfg['profile_config']}\nCheckpoint: {c['checkpoint']}",flush=True)
     model_cfg=ModelConfig(**c)
-    result=[]
-    for image in np.load(job['input']):
-        vf=predict_vector_field(image,model_cfg,device=cfg['device'])
-        mask,_=vector_field_to_mask(vf,image.shape,model_cfg)
-        result.append(mask)
-    np.save(job['output'],np.asarray(result,dtype='int32'))
+    # Same normalization, forward pass and mask conversion as PROFILE inference;
+    # retain one model rather than reloading its checkpoint for every projection.
+    model=build_model(model_cfg,device)
+    with torch.no_grad(),projection_arrays(job) as (images,masks):
+        for i in range(len(images)):
+            print(f'PROFILE projection {i+1}/{len(images)}: running',flush=True)
+            image=np.array(images[i],dtype='float32',copy=True)
+            arr=normalize_image(image,model_cfg.normalization)
+            tensor=torch.from_numpy(arr)[None,None].to(device)
+            field=model(tensor).clamp(-model_cfg.vf_clip,model_cfg.vf_clip)
+            vf=field[0].detach().cpu().numpy().astype(np.float32)
+            del field,tensor,arr,image
+            mask,board=vector_field_to_mask(vf,images.shape[1:],model_cfg)
+            masks[i]=mask
+            del mask,board,vf
+            print(f'PROFILE projection {i+1}/{len(images)}: complete',flush=True)
 
 if __name__=='__main__':
     job=json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))

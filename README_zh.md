@@ -2,7 +2,7 @@
 
 <img src="app/assets/twophoton-studio.png" width="96" alt="TwoPhoton Studio 图标">
 
-TwoPhoton Studio 是基于 Suite2p 的双光子钙成像处理软件。**v0.1.0** 加入流程录制和批量分析，界面使用英文。[English README](README.md) · [版本说明](docs/releases/v0.1.0.md)
+TwoPhoton Studio 是基于 Suite2p 的双光子钙成像处理软件。**v0.2.0** 支持删减 ROI 后保留曲线、恢复旧会话实际使用的配准设置，并改进配准电影预览和 ROI 检测，界面使用英文。[English README](README.md) · [版本说明](docs/releases/v0.2.0.md)
 
 <a id="local-installation"></a>
 
@@ -18,12 +18,12 @@ TwoPhoton Studio 是基于 Suite2p 的双光子钙成像处理软件。**v0.1.0*
 
 ### 1. 下载源码
 
-**下载 ZIP（无需 Git）**。在 [v0.1.0 Releases](https://github.com/yjlu2/TwoPhotonStudio/releases/tag/v0.1.0) 下载 **TwoPhotonStudio-0.1.0-source.zip**，完整解压。下面以 `D:\TwoPhotonStudio-0.1.0` 为例，换盘时把命令中的路径换成实际位置。该目录下应直接看到 `install.py`、`Launch.cmd`、`app` 和 `requirements`。
+**下载 ZIP（无需 Git）**。在 [v0.2.0 Releases](https://github.com/yjlu2/TwoPhotonStudio/releases/tag/v0.2.0) 下载 **TwoPhotonStudio-0.2.0-source.zip**，完整解压。下面以 `D:\TwoPhotonStudio-0.2.0` 为例，换盘时把命令中的路径换成实际位置。该目录下应直接看到 `install.py`、`Launch.cmd`、`app` 和 `requirements`。
 
 **或者用 Git 下载**。已安装 Git 的用户可在 **Anaconda Prompt** 或 **Miniforge Prompt** 运行：
 
 ```bat
-git clone --branch v0.1.0 https://github.com/yjlu2/TwoPhotonStudio.git D:\TwoPhotonStudio-0.1.0
+git clone --branch v0.2.0 https://github.com/yjlu2/TwoPhotonStudio.git D:\TwoPhotonStudio-0.2.0
 ```
 
 ### 2. 在 Conda Prompt 安装
@@ -32,7 +32,7 @@ git clone --branch v0.1.0 https://github.com/yjlu2/TwoPhotonStudio.git D:\TwoPho
 
 ```bat
 conda --version
-cd /d "D:\TwoPhotonStudio-0.1.0"
+cd /d "D:\TwoPhotonStudio-0.2.0"
 python install.py --device cuda
 ```
 
@@ -56,7 +56,7 @@ python install.py --device cpu
 双击解压目录下的 **Launch.cmd**。也可以在 Conda Prompt 中像启动 Suite2p 一样激活环境并运行：
 
 ```bat
-conda activate "D:\TwoPhotonStudio-0.1.0\.local\envs\gui"
+conda activate "D:\TwoPhotonStudio-0.2.0\.local\envs\gui"
 twophoton-studio
 ```
 
@@ -80,14 +80,14 @@ python install.py --check
 
 使用 `--env-root` 时，激活命令中的路径换为对应目录里的 `gui`。安装器下载的权重、日志和配置仍保存在源码目录的 `.local` 下。MATLAB 配准和可编辑 `.fig` 导出调用本机 MATLAB。也可以安装后在软件的 **Settings → Models and environments → MATLAB executable** 指定路径。
 
-### 从 0.0.1 升级
+### 从旧版升级
 
 - **ZIP 安装**：把新版源码解压到一个新目录，在新目录运行上述安装命令。已有的 `cpsam` 可通过 `--cellpose-weights` 复用。
 - **Git 安装**：先确认工作目录内的修改已保存，在原源码目录运行以下命令，然后重跑原来的安装命令。之前指定过 `--env-root` 或 `--matlab` 的用户继续带上原参数。
 
 ```bat
 git fetch --tags
-git switch --detach v0.1.0
+git switch --detach v0.2.0
 ```
 
 旧分析可以用 **Open session** 打开原来的 `session.npy`，也可将它拖入软件。打开时需要能访问会话引用的原始 TIFF 和分析中间文件。迁移软件到另一块盘时，在目标路径重新安装 Conda 环境。
@@ -107,7 +107,7 @@ git switch --detach v0.1.0
 
 ## 第一次分析
 
-在 **Settings** 设置实验帧率和 tau（默认 **23.2 Hz / 1 s**）。导入同一 FOV 的一个或多个单平面、单通道 TIFF，依次运行 **Register / Denoise → Detect / Merge ROIs → Compute traces**。手动编辑 ROI 后，先按 **Finish Add** 回到选择模式，再运行 **Compute traces**。可导出 **Fall.mat**，也可导入同步 MAT 来查看刺激区间和生成 trial 热图。
+在 **Settings** 设置实验帧率和 tau（默认 **23.2 Hz / 1 s**）。导入同一 FOV 的一个或多个单平面、单通道 TIFF，依次运行 **Register / Denoise → Detect / Merge ROIs → Compute traces**。手动加选后先按 **Finish Add** 回到选择模式。新增 ROI 或改动提取设置后运行 **Compute traces**。仅删除 ROI 时，其余曲线及原有 neuropil 掩膜可以继续使用。可导出 **Fall.mat**，也可导入同步 MAT 来查看刺激区间和生成 trial 热图。
 
 有多个 FOV 时，打开 **Tools → Batch workflow → Batch analysis…**，每个 FOV 建一个 dataset group。也可以先用 **Start recording** 跑一次代表性数据，将成功的配准、检测、提取和导出步骤存为 JSON，再为多组数据重放。批处理会保存 `session.npy`、`Fall.mat`、逐组日志和汇总报告。每组自动识别结果仍需复核，刺激同步 MAT 按组单独导入。[批处理操作说明](app/Batch_workflow_help.txt)
 

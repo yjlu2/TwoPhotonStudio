@@ -21,8 +21,36 @@ from step_worker import Worker, error_summary
 from error_catalog import write_diagnostic_log
 from copyable_paths import PathTable, PathList
 from workflow_recipe import WorkflowRecorder
+from movie_preview import MoviePreviewWorker
+from trace_selection import match_trace_rows, select_trace_rows, load_trace_arrays, can_restore_deleted_traces
+from preparation_state import (completed_preparation, preparation_differences,
+                               restore_preparation, describe_differences, METHOD_NAMES)
+
+APP_TITLE='TwoPhoton Studio 0.2.0'
 
 pg.setConfigOptions(imageAxisOrder='row-major', antialias=False)
+
+def normalized_dff_display(values,rows=None):
+    """Normalize finite samples per ROI for display; preserve every missing value.
+
+    Work one row at a time so opening a heatmap does not create several full
+    float64 copies of a long recording. A constant valid row is zero; a row
+    without valid samples remains entirely NaN.
+    """
+    values=np.asarray(values)
+    if values.ndim!=2:raise ValueError('Expected dF/F traces with shape ROIs x frames.')
+    if rows is None:rows=np.arange(len(values))
+    normalized=np.full((len(rows),values.shape[1]),np.nan,dtype=float)
+    missing_counts=np.zeros(len(rows),dtype='int64')
+    for i,index in enumerate(rows):
+        row=values[index]
+        finite=np.isfinite(row);missing_counts[i]=row.size-int(finite.sum())
+        if not finite.any():continue
+        valid=np.asarray(row[finite],dtype=float)
+        centered=valid-np.median(valid)
+        scale=np.percentile(np.abs(centered),95)
+        normalized[i,finite]=np.clip(centered/scale,-1,1) if scale>1e-12 else 0.
+    return normalized,missing_counts
 
 class Settings(Q.QDialog):
     def __init__(self, cfg, parent):
@@ -169,12 +197,20 @@ class HeatmapWindow(Q.QDialog):
 
 class Studio(Q.QMainWindow):
     def __init__(self):
-        super().__init__(); self.setWindowTitle('TwoPhoton Studio 0.1.0 | Suite2p workflow'); self.resize(1500,960)
+        super().__init__(); self.setWindowTitle(APP_TITLE); self.resize(1500,960)
         self.display_levels={}; self.contrast_dialog=None
         self.cfg=B.defaults(); self.session=dict(root='',ops_file='',stat=[],result='',frame_times=None)
         self.workflow_recorder=WorkflowRecorder();self.last_workflow=None
         self.setAcceptDrops(True)
         self.worker=None; self.dirty=True; self.selected=-1; self.traces={}; self.adding=False; self.polygon=[]; self.pending=0
+        self.trace_indices=np.empty(0,dtype=np.intp); self.trace_stat=[]
+        self.movie_preview=MoviePreviewWorker(self);self.movie_preview.finished.connect(self.movie_preview_finished)
+        self.movie_preview_epoch=0;self.movie_source=None;self.displayed_frame=None;self.displayed_window=None
+        self.background_mode=None;self.closing_preview=False;self.fov_fit_pending=False
+        self.movie_request_timer=QtCore.QTimer(self);self.movie_request_timer.setSingleShot(True)
+        self.movie_request_timer.setInterval(33);self.movie_request_timer.timeout.connect(self.submit_movie_preview)
+        self.movie_poll_timer=QtCore.QTimer(self);self.movie_poll_timer.setInterval(33)
+        self.movie_poll_timer.timeout.connect(self.poll_movie_preview)
         self.roi_revision=0; self.mean=None; self.movie=None; self.valid_area=None; self.valid_bounds=None; self.controls=[]
         self.undo_rois=None
         self.edge_cache={}
@@ -226,7 +262,8 @@ class Studio(Q.QMainWindow):
         self.settings_button.clicked.connect(lambda:self.guard(self.settings))
         self.controls.append(self.settings_button); header_layout.addWidget(self.settings_button)
         self.left_tabs.setCornerWidget(header,QtCore.Qt.TopRightCorner)
-        for title,fn in [('Import label mask...',self.import_label_mask),
+        for title,fn in [('Use existing registration settings',self.use_existing_preparation),
+                         ('Import label mask...',self.import_label_mask),
                          ('Import manual neuropil / re-extract...',self.import_manual_neuropil),
                          ('Common errors...',self.show_error_reference)]:
             action=tools.addAction(title)
@@ -300,7 +337,7 @@ class Studio(Q.QMainWindow):
         viewerbar.addWidget(Q.QLabel('Movie temporal average'))
         self.movie_average=Q.QComboBox(); self.movie_average.addItems(['Raw (1 frame)','3 frames','5 frames','9 frames','15 frames'])
         self.movie_average.setCurrentIndex(2)
-        self.movie_average.setToolTip('Display only: centered temporal mean. Registration, TIFF export, ROI detection, and traces remain frame-resolved.')
+        self.movie_average.setToolTip('Display only: centered temporal mean. Movie reading runs in the background; adjacent frames reuse their shared sum. Analysis and TIFF exports remain frame-resolved.')
         self.movie_average.currentIndexChanged.connect(self.show_background); viewerbar.addWidget(self.movie_average)
         self.filter=Q.QComboBox(); self.filter.addItems(['All ROIs','Cells','Not cells','Unreviewed']); viewerbar.addWidget(self.filter); self.filter.currentIndexChanged.connect(self.refresh)
         self.labels=Q.QCheckBox('ROI numbers'); viewerbar.addWidget(self.labels); self.labels.toggled.connect(self.render)
@@ -348,6 +385,7 @@ class Studio(Q.QMainWindow):
         self.closure_ring=pg.ScatterPlotItem(pxMode=False,pen=pg.mkPen('#ff4545',width=2),brush=None)
         self.closure_ring.setZValue(30); self.ax.addItem(self.closure_ring)
         self.slider=Q.QSlider(QtCore.Qt.Horizontal); self.slider.setRange(0,0); self.slider.valueChanged.connect(self.frame_changed); fvl.addWidget(self.slider)
+        self.slider.sliderReleased.connect(self.submit_movie_preview)
         self.frame_label=Q.QLabel(''); fvl.addWidget(self.frame_label)
         trace_panel=Q.QWidget(); tvl=Q.QVBoxLayout(trace_panel); tvl.setContentsMargins(0,0,0,0); self.fov_trace_splitter.addWidget(trace_panel)
         tracebar=Q.QHBoxLayout(); tvl.addLayout(tracebar)
@@ -411,7 +449,7 @@ class Studio(Q.QMainWindow):
         if self.worker and self.worker.isRunning():raise ValueError('Wait for processing before recording a workflow.')
         if self.adding:raise ValueError('Finish manual Add before recording a workflow.')
         self.workflow_recorder.start()
-        self.setWindowTitle('TwoPhoton Studio | Recording workflow')
+        self.setWindowTitle(APP_TITLE)
         self.update_workflow_actions()
         self.banner.setText('Recording workflow. Import a sample and complete Register, Detect, Compute traces and Export Fall.mat.')
         self.log.appendPlainText('Workflow recording started. Manual ROI coordinates and cell labels are not replayed.')
@@ -426,13 +464,13 @@ class Studio(Q.QMainWindow):
         self.workflow_recorder.active=False;self.last_workflow=recipe
         prefs=QtCore.QSettings(str(B.STATE/'preferences.ini'),QtCore.QSettings.IniFormat)
         prefs.setValue('batch/last_workflow',path);prefs.sync()
-        self.setWindowTitle('TwoPhoton Studio 0.1.0 | Suite2p workflow')
+        self.setWindowTitle(APP_TITLE)
         self.update_workflow_actions()
         self.banner.setText('Workflow saved. Open Tools > Batch workflow > Batch analysis to assign other datasets.')
         self.log.appendPlainText('Recorded workflow: '+path)
     def discard_workflow_recording(self):
         self.workflow_recorder.active=False;self.update_workflow_actions()
-        self.setWindowTitle('TwoPhoton Studio 0.1.0 | Suite2p workflow')
+        self.setWindowTitle(APP_TITLE)
         self.banner.setText('Workflow recording discarded.')
     def open_batch_workflow(self):
         if self.worker and self.worker.isRunning():return
@@ -538,16 +576,38 @@ class Studio(Q.QMainWindow):
         return copy.deepcopy(self.cfg)
     def reg_changed(self): self.prep_changed()
     def prep_changed(self):
-        if self.session['ops_file']:
-            self.banner.setText('Preparation settings changed. Run step 1 again; old results remain available for inspection.')
+        if not self.session['ops_file']:return
+        try:
+            changes=preparation_differences(self.completed_settings(),self.config())
+        except (OSError,ValueError,KeyError):
+            self.banner.setText('Preparation metadata could not be checked. Existing results remain available for inspection.')
+            return
+        if changes:
+            self.banner.setText('Options differ from completed preparation. Use Tools > Use existing registration settings to reuse it, or run step 1 to apply new settings.')
+        else:self.banner.setText('Existing registration is ready. ROIs and computed traces are retained.')
+    def completed_settings(self):
+        if not self.session['ops_file']:raise ValueError('Run step 1 first.')
+        return completed_preparation(self.session['ops_file'],B.defaults(),B.relocate_config)
+    def sync_preparation_controls(self):
+        controls=(self.s2p_backend,self.reg,self.support,self.continuous,self.registered_tiff)
+        blockers=[QtCore.QSignalBlocker(control) for control in controls]
+        try:
+            self.s2p_backend.setCurrentIndex(1 if self.cfg.get('suite2p_backend')=='gpu' else 0)
+            self.reg.setCurrentIndex(['suite2p','matlab','already'].index(self.cfg['registration']))
+            self.support.setChecked(self.cfg['support'])
+            self.continuous.setChecked(self.cfg.get('continuous_files',True))
+            mode=self.cfg.get('registered_tiff_mode','separate')
+            self.registered_tiff.setCurrentIndex(('separate','combined','none').index(mode) if mode in ('separate','combined','none') else 0)
+        finally:del blockers
+    def use_existing_preparation(self):
+        prepared=self.completed_settings();changes=preparation_differences(prepared,self.config())
+        self.cfg=restore_preparation(self.cfg,prepared);self.sync_preparation_controls()
+        self.log.appendPlainText('Using completed preparation: '+METHOD_NAMES[self.cfg['registration']])
+        if changes:self.log.appendPlainText(describe_differences(changes))
+        self.banner.setText('Using existing registration. ROIs and traces retained; Detect / Merge ROIs is ready.')
     def require_prepared(self):
-        if not self.session['ops_file']: raise ValueError('Run step 1 first.')
-        prep=B.relocate_config(json.loads((Path(self.session['ops_file']).parent/'preparation.json').read_text(encoding='utf-8'))['cfg'])
-        cfg=self.config()
-        keys=['registration','support','continuous_files','block_size','maxregshift','maxregshiftNR',
-              'support_checkpoint','support_bs','reg_code']
-        if any(prep.get(k,True if k=='continuous_files' else None)!=cfg.get(k) for k in keys):
-            raise ValueError('Registration or denoising settings changed. Run step 1 again.')
+        changes=preparation_differences(self.completed_settings(),self.config())
+        if changes:raise ValueError('Prepared settings mismatch:\n'+describe_differences(changes))
     def settings(self):
         dialog=Settings(self.config(),self)
         if dialog.exec_():
@@ -742,6 +802,7 @@ class Studio(Q.QMainWindow):
             self.log.appendPlainText('Original analysis snapshot: '+str(destination/'parent_session.npy'))
         self.run(partial(create_extended_session,snapshot,config,dirty,combined,str(destination)),done)
     def activate_imported_session(self,root,meta):
+        self.reset_movie_preview();self.movie_source=None
         self.workflow_recorder.commit(dict(kind='new_import'))
         self.session=dict(root=root,ops_file='',stat=[],result='',frame_times=None,sync=None)
         self.undo_rois=None; self.edge_cache={}; self.update_sources()
@@ -765,11 +826,14 @@ class Studio(Q.QMainWindow):
         self.polygon=[]; self.polyline.setData([],[]); self.invalidate(); self.load_movie()
         self.refresh(); self.banner.setText('Registration complete. Run automatic detection; additional detectors merge new candidates.')
     def load_movie(self):
+        self.reset_movie_preview()
         self.display_levels.clear()
         self.source_meta=json.loads((Path(self.session['root'])/'source.json').read_text(encoding='utf-8'))
         ops=np.load(self.session['ops_file'],allow_pickle=True).item(); self.mean=ops['meanImg']; self.movie=B.binary_movie(ops)
+        self.movie_source=(str(self.movie.filename),tuple(self.movie.shape),self.movie.dtype.str,int(self.movie.offset))
         self.valid_area=B.valid_mask(ops); self.valid_bounds=tuple(int(v) for pair in (ops['yrange'],ops['xrange']) for v in pair)
-        self.slider.setRange(0,len(self.movie)-1); self.show_background(); self.ax.autoRange()
+        self.slider.blockSignals(True);self.slider.setRange(0,len(self.movie)-1);self.slider.blockSignals(False)
+        self.fov_fit_pending=True;self.show_background()
     def detect(self):
         self.require_prepared()
         if self.adding: raise ValueError('Finish manual Add first.')
@@ -793,8 +857,11 @@ class Studio(Q.QMainWindow):
             self.left_tabs.setCurrentWidget(self.roi_widget)
             self.banner.setText(f'{len(stat)} ROIs; {ignored} duplicates omitted. Run step 3.')
         self.run(partial(B.detect,self.session['ops_file'],cfg,method),done)
-    def invalidate(self):
+    def invalidate(self,clear_undo=True):
         self.dirty=True; self.traces={}; self.roi_revision+=1
+        self.trace_indices=np.empty(0,dtype=np.intp); self.trace_stat=[]
+        self.session['traces_invalidated']=True
+        if clear_undo:self.undo_rois=None
         for plot in self.trace_widgets: plot.clear()
     def calculate(self):
         self.require_prepared()
@@ -818,16 +885,19 @@ class Studio(Q.QMainWindow):
             self.calculated(result)
             self.save_session()
             self.banner.setText('Manual neuropil Fneu re-extracted. Fall-2.mat updated; original traces backed up.')
-        self.run(partial(reextract_manual_neuropil,self.session['result'],path,destination,self.cfg['matlab']),done)
+        self.run(partial(reextract_manual_neuropil,self.session['result'],path,destination,self.cfg['matlab'],session=copy.deepcopy(self.session)),done)
     def calculated(self,path):
         self.session['result']=path; self.session['stat']=list(np.load(Path(path)/'stat.npy',allow_pickle=True))
+        self.session.pop('traces_invalidated',None); self.undo_rois=None; self.roi_revision+=1
         self.dirty=False; self.load_traces(); self.refresh(); self.banner.setText('Traces ready. Click an ROI to inspect F, Fneu, Fc and spks. Review cell labels.')
         removed_path=Path(path)/'removed_roi_ids.json'
         if removed_path.exists():
             removed=json.loads(removed_path.read_text(encoding='utf-8'))
             if removed: self.banner.setText(f'Traces ready for {len(self.session["stat"])} ROIs; {len(removed)} invalid or redundant overlapping candidates removed. Review cell labels.')
     def load_traces(self):
-        self.traces={n:np.load(Path(self.session['result'])/(n+'.npy'),mmap_mode='r') for n in ('F','Fneu','Fc','spks','dff')}
+        _,indices,extracted=select_trace_rows(self.session)
+        arrays=load_trace_arrays(self.session['result'],('F','Fneu','Fc','spks','dff'),len(extracted))
+        self.trace_indices=indices; self.trace_stat=extracted; self.traces=arrays
     def import_label_mask(self):
         self.workflow_recorder.note('Imported label masks are specimen-specific and are not replayed.')
         self.require_prepared()
@@ -874,35 +944,43 @@ class Studio(Q.QMainWindow):
         self.banner.setText(f'Imported {len(stat)} label-mask ROIs. Run Compute traces.')
     def show_trace_heatmap(self):
         if self.dirty or not self.traces: raise ValueError('Compute traces first.')
-        values=np.asarray(self.traces['dff'],dtype=float)
-        center=np.nanmedian(values,axis=1,keepdims=True)
-        scale=np.nanpercentile(np.abs(values-center),95,axis=1,keepdims=True)
-        z=np.divide(values-center,scale,out=np.zeros_like(values),where=scale>1e-12)
-        z=np.clip(z,-1,1)
+        if not self.session['stat']:raise ValueError('No ROIs remain. Undo deletion or add ROIs first.')
+        z,missing_counts=normalized_dff_display(self.traces['dff'],self.trace_indices)
         dialog=Q.QDialog(); dialog.setWindowTitle('dF/F trace heatmap | click a row to select ROI'); dialog.resize(1200,700)
         dialog.setModal(False)
         layout=Q.QVBoxLayout(dialog); graph=pg.GraphicsLayoutWidget(); layout.addWidget(graph,1)
         plot=graph.addPlot(); plot.setLabel('left','ROI'); plot.setLabel('bottom','Time','s')
-        image=pg.ImageItem(z); n=z.shape[1]; times=self.session.get('frame_times')
+        image=pg.ImageItem(z,autoLevels=False,levels=(-1,1)); n=z.shape[1]; times=self.session.get('frame_times')
         if times is None: times=np.arange(n,dtype=float)/self.cfg['fs']
         times=np.asarray(times,dtype=float).reshape(-1)
         start=float(times[0]) if len(times) else 0.
         duration=(float(times[-1]-times[0]) if len(times)>1 else (n-1)/self.cfg['fs'])
-        image.setRect(QtCore.QRectF(start,0,max(duration,1e-9),z.shape[0])); plot.addItem(image)
+        image_rect=QtCore.QRectF(start,0,max(duration,1e-9),z.shape[0])
+        missing_background=Q.QGraphicsRectItem(image_rect)
+        missing_background.setPen(pg.mkPen(None));missing_background.setBrush(pg.mkBrush('#808080'))
+        missing_background.setZValue(-1);plot.addItem(missing_background)
+        image.setRect(image_rect); plot.addItem(image)
         plot.getAxis('left').setTicks([[(i+.5,str(i+1)) for i in range(z.shape[0])]])
         highlight=pg.LinearRegionItem(values=(0,1),orientation='horizontal',movable=False,
             brush=pg.mkBrush(255,255,255,25),pen=pg.mkPen('#ff4545',width=2))
         highlight.setZValue(10); plot.addItem(highlight); highlight.hide()
+        if missing_counts.any():
+            affected=int(np.count_nonzero(missing_counts));entire=int(np.count_nonzero(missing_counts==n))
+            note=Q.QLabel(f'Gray = unavailable dF/F. {affected}/{z.shape[0]} ROIs affected; {entire} entirely missing. Inspect F0 and neuropil correction.')
+            note.setWordWrap(True);note.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            layout.addWidget(note)
         status=Q.QLabel('Click a heatmap row or select an ROI in the main image.'); layout.addWidget(status)
         revision=self.roi_revision
         def update_selection():
             valid=revision==self.roi_revision and not self.dirty
             if valid and 0<=self.selected<z.shape[0]:
                 highlight.setRegion((self.selected,self.selected+1)); highlight.show()
-                status.setText(f'Selected ROI {self.selected+1} | highlighted in the main image and trace panel')
+                missing=int(missing_counts[self.selected])
+                quality=f' | dF/F unavailable: {missing}/{n} frames ({100*missing/n:.1f}%)' if missing else ''
+                status.setText(f'Selected ROI {self.selected+1} | highlighted in the main image and trace panel'+quality)
             else:
                 highlight.hide()
-                if not valid: status.setText('ROI set changed: close this heatmap and reopen after Compute traces.')
+                if not valid: status.setText('ROI set changed: close and reopen this heatmap for the current ROIs.')
         dialog.update_roi_selection=update_selection
         def choose_row(event):
             if event.button()!=QtCore.Qt.LeftButton or revision!=self.roi_revision or self.dirty: return
@@ -927,6 +1005,8 @@ class Studio(Q.QMainWindow):
         export=Q.QPushButton('Export MATLAB FIG...'); buttons.addWidget(export)
         close=Q.QPushButton('Close'); close.clicked.connect(dialog.accept); buttons.addWidget(close)
         def export_fig():
+            if revision!=self.roi_revision or self.dirty:
+                raise ValueError('ROI set changed. Close and reopen this heatmap before exporting.')
             suggested=str(Path(self.session['root'])/'dff_trace_heatmap.fig')
             path,_=Q.QFileDialog.getSaveFileName(dialog,'Export editable MATLAB heatmap',suggested,'MATLAB figure (*.fig)')
             if not path: return
@@ -959,8 +1039,9 @@ class Studio(Q.QMainWindow):
             dialog.levels_changed.connect(self.set_display_levels)
             dialog.auto_requested.connect(self.auto_display_levels)
             dialog.reset_requested.connect(self.reset_display_levels)
-        self.show_background()
         self.contrast_dialog.show(); self.contrast_dialog.raise_(); self.contrast_dialog.activateWindow()
+        if self.image.image is not None:
+            self.contrast_dialog.update_image(self.image.image,self.image.getLevels())
     def set_display_levels(self,lo,hi):
         self.display_levels[self.background.currentIndex()]=(lo,hi)
         self.image.setLevels((lo,hi))
@@ -980,41 +1061,86 @@ class Studio(Q.QMainWindow):
         self.display_levels.pop(self.background.currentIndex(),None); self.show_background()
     def show_background(self):
         if self.mean is None: return
-        mode=self.background.currentIndex(); frame=self.mean
+        mode=self.background.currentIndex()
+        if mode!=self.background_mode:
+            self.reset_movie_preview();self.background_mode=mode
+            if mode==3:self.image.clear()
+        if mode==3:
+            self.submit_movie_preview();return
+        frame=self.mean
         folder=Path(self.session['ops_file']).parent
         if mode==1: frame=np.load(folder/'std.npy')
         if mode==2:
             if (folder/'denoised_mean.npy').exists(): frame=np.load(folder/'denoised_mean.npy')
             else: self.log.appendPlainText('SUPPORT was not used. Showing registered mean.')
-        if mode==3:
-            window=(1,3,5,9,15)[self.movie_average.currentIndex()]
-            frame=B.temporal_average_frame(self.movie,self.slider.value(),window)
-        mode=self.background.currentIndex()
-        levels=self.display_levels.get(mode)
+        self.paint_background(frame,mode)
+        self.frame_changed_label();self.update_frame_lines()
+    def paint_background(self,frame,mode,auto_levels=None):
+        levels=self.display_levels.get(mode,auto_levels)
         if levels is None:
             finite=np.asarray(frame); finite=finite[np.isfinite(finite)]
             if not finite.size: return
             low,high=np.percentile(finite,[1,self.contrast.value()])
             levels=(float(low),float(max(high,low+max(abs(low)*1e-8,1e-7))))
         self.image.setImage(frame,levels=levels,autoLevels=False)
-        if self.contrast_dialog is not None:
+        if self.fov_fit_pending:
+            # Match the original Fit FOV scale, after asynchronous pixels arrive.
+            # Do not change the user's zoom on subsequent slider updates.
+            self.fov_fit_pending=False;self.ax.autoRange()
+        if self.contrast_dialog is not None and self.contrast_dialog.isVisible():
             self.contrast_dialog.update_image(frame,levels)
+    def reset_movie_preview(self):
+        self.movie_request_timer.stop();self.movie_poll_timer.stop()
+        self.movie_preview_epoch=self.movie_preview.clear()
+        self.displayed_frame=self.displayed_window=None;self.background_mode=None
+    def submit_movie_preview(self):
+        self.movie_request_timer.stop()
+        if self.closing_preview or self.background.currentIndex()!=3 or self.movie_source is None:return
+        window=(1,3,5,9,15)[self.movie_average.currentIndex()]
+        self.movie_preview.submit(self.movie_source,self.slider.value(),window,self.contrast.value(),3 not in self.display_levels)
+        if not self.movie_poll_timer.isActive():self.movie_poll_timer.start()
         self.frame_changed_label()
+    def poll_movie_preview(self):
+        result=self.movie_preview.take_result()
+        if result is None or result['epoch']!=self.movie_preview_epoch or self.background.currentIndex()!=3:return
+        if 'error' in result:
+            detail=result['error'];self.reset_movie_preview()
+            path=write_diagnostic_log(detail,self.step_log_path())
+            self.error(error_summary(detail),str(path));return
+        if result['window']!=(1,3,5,9,15)[self.movie_average.currentIndex()]:return
+        if 3 not in self.display_levels:
+            if result['percentile']!=self.contrast.value() or result['levels'] is None:
+                self.submit_movie_preview();return
+        self.paint_background(result['frame'],3,result['levels'])
+        self.displayed_frame=result['index'];self.displayed_window=result['window']
+        self.frame_changed_label();self.update_frame_lines()
     def frame_changed(self):
-        if self.background.currentIndex()==3: self.show_background()
+        if self.background.currentIndex()==3:
+            # Coalesce mouse/keyboard bursts; release submits the final position immediately.
+            if not self.movie_request_timer.isActive():self.movie_request_timer.start()
+        else:self.update_frame_lines()
         self.frame_changed_label()
+    def update_frame_lines(self):
         for line in self.frame_lines: line.setValue(self.current_frame_time())
+    def current_display_frame(self):
+        if self.background.currentIndex()==3 and self.displayed_frame is not None:return self.displayed_frame
+        return self.slider.value()
     def current_frame_time(self):
-        t=self.slider.value(); times=self.session.get('frame_times')
+        t=self.current_display_frame(); times=self.session.get('frame_times')
         return float(t/self.cfg['fs'] if times is None else times[t])
     def frame_changed_label(self):
         if self.movie is None: return
-        t=self.slider.value(); times=self.session.get('frame_times')
+        if self.background.currentIndex()==3 and self.displayed_frame is None:
+            self.frame_label.setText(f'Loading registered frame {self.slider.value()+1}/{len(self.movie)}...');return
+        t=self.current_display_frame(); times=self.session.get('frame_times')
         seconds=t/self.cfg['fs'] if times is None else times[t]
         source='nominal time' if times is None else 'acquisition time'
         _,file_id,page=self.source_meta['frame_map'][t]
         filename=Path(self.source_meta['files'][file_id-1]).name
-        self.frame_label.setText(f'Frame {t+1}/{len(self.movie)} | {seconds:.3f} s ({source}) | {filename} / page {page}')
+        pending=''
+        if self.background.currentIndex()==3 and (t!=self.slider.value() or self.displayed_window!=(1,3,5,9,15)[self.movie_average.currentIndex()]):
+            pending=f' | Loading frame {self.slider.value()+1}...'
+        self.frame_label.setText(f'Frame {t+1}/{len(self.movie)} | {seconds:.3f} s ({source}) | {filename} / page {page}'+pending)
     def render(self):
         for window in self.analysis_windows:
             if hasattr(window,'update_roi_selection'): window.update_roi_selection()
@@ -1246,7 +1372,7 @@ class Studio(Q.QMainWindow):
                 continue
             for name,(check,color) in self.trace_checks.items():
                 if not check.isChecked(): continue
-                values=self.traces[name][i]
+                values=self.traces[name][self.trace_indices[i]]
                 if self.normalize.isChecked():
                     finite=values[np.isfinite(values)]
                     if len(finite): values=(values-finite.min())/max(float(np.ptp(finite)),1e-9)
@@ -1282,17 +1408,29 @@ class Studio(Q.QMainWindow):
         if not ids: return
         self.delete_indices(ids,f'Deleted {len(ids)} ROIs.')
     def delete_indices(self,ids,message):
-        ids=sorted(set(ids),reverse=True)
+        ids=sorted({int(i) for i in ids if 0<=int(i)<len(self.session['stat'])},reverse=True)
+        if not ids:return
         self.workflow_recorder.note('Manual ROI deletions are not replayed.')
-        self.undo_rois=copy.deepcopy(self.session['stat'])
+        ready=not self.dirty and bool(self.traces)
+        self.undo_rois=dict(stat=copy.deepcopy(self.session['stat']),dirty=self.dirty)
         for i in ids: del self.session['stat'][i]
-        self.selected=-1; self.invalidate(); self.refresh()
-        next_step=' Continue adding or use Finish Add to select ROIs. Compute traces later in Workflow.' if self.adding else ' Recompute traces to update neuropil.'
+        self.selected=-1
+        if ready:
+            self.trace_indices=match_trace_rows(self.session['stat'],self.trace_stat); self.roi_revision+=1
+        else:self.invalidate(clear_undo=False)
+        self.refresh()
+        next_step=' Existing traces retained with their original neuropil masks.' if ready else ' Uncomputed ROIs still need Compute traces.'
+        if self.adding:next_step+=' Finish Add to return to ROI selection.'
         self.banner.setText(message+' Undo is available.'+next_step)
     def undo_delete(self):
         if self.undo_rois is None: return
-        self.session['stat']=self.undo_rois; self.undo_rois=None; self.selected=-1; self.invalidate(); self.refresh()
-        self.banner.setText('ROI deletion undone.'+(' Continue adding or use Finish Add to select ROIs. Compute traces later in Workflow.' if self.adding else ' Recompute traces to update neuropil.'))
+        snapshot=self.undo_rois; self.undo_rois=None
+        self.session['stat']=snapshot['stat']; self.selected=-1
+        if not snapshot['dirty'] and self.traces:
+            self.trace_indices=match_trace_rows(self.session['stat'],self.trace_stat); self.dirty=False; self.roi_revision+=1
+        else:self.invalidate()
+        self.refresh()
+        self.banner.setText('ROI deletion undone.'+(' Existing traces restored.' if not self.dirty else ' Uncomputed ROIs still need Compute traces.'))
     def start_add(self):
         self.require_prepared(); self.adding=True; self.pending=0; self.polygon=[]
         self.freehand_drawing=False; self.freehand_left_start=False
@@ -1359,19 +1497,31 @@ class Studio(Q.QMainWindow):
             if state.get(key) and not Path(state[key]).exists():
                 raise FileNotFoundError('Saved session '+key+' path is unavailable: '+str(state[key]))
         self.cfg=value['cfg']; self.session=state; self.dirty=value.get('dirty',True)
+        self.roi_revision+=1
         # Legacy sessions used rectangular masks; retain their extraction setting.
         self.cfg.setdefault('circular_neuropil',False)
-        self.cfg=B.relocate_config({**B.defaults(),**self.cfg}); self.s2p_backend.setCurrentIndex(1 if self.cfg.get('suite2p_backend')=='gpu' else 0)
+        self.cfg=B.relocate_config({**B.defaults(),**self.cfg})
+        restored=[]
+        if self.session['ops_file'] and (Path(self.session['ops_file']).parent/'preparation.json').is_file():
+            prepared=self.completed_settings();restored=preparation_differences(prepared,self.cfg)
+            self.cfg=restore_preparation(self.cfg,prepared)
+        self.sync_preparation_controls()
         self.undo_rois=None; self.update_sources(); self.profile_label.setText('PROFILE: '+(self.cfg.get('profile_config') or 'no config selected'))
         self.param_label.setText(f'{self.cfg["fs"]:g} Hz  |  tau {self.cfg["tau"]:g} s')
-        self.reg.blockSignals(True); self.reg.setCurrentIndex(['suite2p','matlab','already'].index(self.cfg['registration'])); self.reg.blockSignals(False)
-        self.support.setChecked(self.cfg['support']); self.continuous.setChecked(self.cfg.get('continuous_files',True)); self.selected=-1; self.adding=False
-        mode=self.cfg.get('registered_tiff_mode','separate')
-        self.registered_tiff.setCurrentIndex(('separate','combined','none').index(mode) if mode in ('separate','combined','none') else 0)
-        self.traces={}; self.mean=None; self.movie=None
+        self.selected=-1; self.adding=False
+        self.reset_movie_preview();self.movie_source=None
+        self.traces={}; self.trace_stat=[]; self.trace_indices=np.empty(0,dtype=np.intp); self.mean=None; self.movie=None
+        recovered=self.dirty and can_restore_deleted_traces(self.session,self.cfg)
+        if recovered:self.dirty=False
         if self.session['ops_file']: self.load_movie()
         if not self.dirty and self.session['result']: self.load_traces()
         self.refresh(); self.banner.setText('Session loaded.')
+        if restored:
+            self.log.appendPlainText('Restored completed preparation settings while opening the session:\n'+describe_differences(restored))
+            self.banner.setText('Session loaded with existing '+METHOD_NAMES[self.cfg['registration']]+' registration. ROIs and traces retained.')
+        if recovered:
+            self.banner.setText('Session loaded. Existing traces recovered for the remaining ROIs; original neuropil masks retained.')
+            self.log.appendPlainText('Recovered computed traces by ROI ID after deletion. No extraction was rerun.')
         if self.workflow_recorder.active:
             self.workflow_recorder.commit(dict(kind='new_import'))
             self.log.appendPlainText('Workflow recording reset for the loaded session. Record registration and the following automatic steps.')
@@ -1442,7 +1592,13 @@ class Studio(Q.QMainWindow):
     def closeEvent(self,event):
         if self.worker and self.worker.isRunning():
             Q.QMessageBox.information(self,'Processing','Wait for the current step to finish before closing.'); event.ignore(); return
+        self.movie_request_timer.stop();self.movie_poll_timer.stop();self.movie_preview.shutdown()
+        if self.movie_preview.isRunning():
+            self.closing_preview=True;self.centralWidget().setEnabled(False)
+            self.banner.setText('Closing movie preview...');event.ignore();return
         event.accept()
+    def movie_preview_finished(self):
+        if self.closing_preview:QtCore.QTimer.singleShot(0,self.close)
 
 if __name__=='__main__':
     if sys.platform == 'win32':

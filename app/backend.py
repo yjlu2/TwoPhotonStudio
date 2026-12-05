@@ -17,6 +17,7 @@ import tifffile
 from tiff_frames import layout, frames, normalize_for_page_readers
 from tiff_intensity import supported_dtype, prepare_inputs
 from scipy.io import savemat, loadmat
+from trace_selection import select_trace_rows, load_trace_arrays, take_trace_rows
 
 HERE = Path(__file__).resolve().parent
 from runtime_config import runtime_defaults, rebind_runtime, state_dir
@@ -407,27 +408,32 @@ def detect(ops_file, cfg, method, log=print):
         ops['save_path'] = str(run)
         _, stat = native_detect(ops)
     else:
-        mov = binary_movie(ops)
-        # Multiple time windows supplement the global morphological projection.
-        projections = [ops['meanImg']]
+        from detection_projections import BinaryMovieReader,save_mean_projections
+        global_mean = ops['meanImg']
         if cfg['support'] and (ops_file.parent/'denoised_mean.npy').exists():
-            projections = [np.load(ops_file.parent/'denoised_mean.npy')]
-        if method == 'cellpose':
-            for ids in np.array_split(np.arange(len(mov)), min(4, len(mov))):
-                projections.append(summaries(mov[ids[0]:ids[-1]+1])[0])
-        np.save(run/'projections.npy', np.asarray(projections))
+            global_mean = np.load(ops_file.parent/'denoised_mean.npy')
+        with BinaryMovieReader(ops['reg_file'],(ops['nframes'],ops['Ly'],ops['Lx'])) as mov:
+            projection_windows=save_mean_projections(mov,global_mean,run/'projections.npy',log)
+        write_json(run/'projection_windows.json',dict(
+            method=method,source_movie=prep['detection_file'],
+            frame_indexing='1-based global input frame order; inclusive end',
+            projections=projection_windows))
+        log(f'{method}: detecting from {len(projection_windows)} mean images (global + {len(projection_windows)-1} temporal segments).')
         write_json(run/'job.json', dict(cfg=cfg, input=str(run/'projections.npy'), output=str(run/'masks.npy')))
         launch([cfg[method+'_python'], HERE/'model_worker.py', method, run/'job.json'], log,
                log_path=run/'inference.log')
-        masks = np.load(run/'masks.npy')
+        masks = np.load(run/'masks.npy',mmap_mode='r')
         stat = []
-        for labels in masks:
-            for label in np.unique(labels):
-                if not label:
-                    continue
-                y, x = np.where(labels == label)
-                if len(y) >= 3:
-                    stat.append(dict(ypix=y, xpix=x, lam=np.ones(len(y), 'float32')))
+        try:
+            for labels in masks:
+                for label in np.unique(labels):
+                    if not label:
+                        continue
+                    y, x = np.where(labels == label)
+                    if len(y) >= 3:
+                        stat.append(dict(ypix=y, xpix=x, lam=np.ones(len(y), 'float32')))
+        finally:
+            masks._mmap.close()
     clean = []
     valid = valid_mask(ops)
     for s in stat:
@@ -608,15 +614,11 @@ def _matlab_export_value(value):
 
 def export_mat(session, destination, replace=False, log=print):
     result = Path(session['result'])
-    stat = np.load(result/'stat.npy', allow_pickle=True)
-    current = session['stat']
-    if [s['roi_id'] for s in stat] != [s['roi_id'] for s in current]:
-        raise ValueError('ROI identities changed. Recompute traces.')
-    arrays = {n:np.load(result/(n+'.npy'),mmap_mode='r') for n in ('F','Fneu','Fc','F0','dff','spks','iscell')}
+    stat,rows,extracted=select_trace_rows(session)
+    original=load_trace_arrays(result,('F','Fneu','Fc','F0','dff','spks','iscell'),len(extracted))
+    arrays={name:take_trace_rows(value,rows) for name,value in original.items()}
     arrays['iscell']=np.array(arrays['iscell'],copy=True)
     for i,s in enumerate(stat):
-        s['accepted'] = current[i]['accepted']
-        s['reviewed'] = current[i]['reviewed']
         arrays['iscell'][i,0] = s['accepted']
     root = Path(session['root'])
     source = json.loads((root/'source.json').read_text(encoding='utf-8'))
@@ -629,7 +631,9 @@ def export_mat(session, destination, replace=False, log=print):
         frameMap=np.column_stack([source['frame_map'], frame_times]), filelist=source['files'],
         roi_ids=np.array([s['roi_id'] for s in stat], dtype=object),
         roi_source=np.array([s['source'] for s in stat], dtype=object),
-        provenance=dict(app='TwoPhoton Studio 1.3.3', extraction=ops.get('extraction_backend','native suite2p 0.10.3'),
+        provenance=dict(app='TwoPhoton Studio 0.2.0', extraction=ops.get('extraction_backend','native suite2p 0.10.3'),
+            source_result=str(result),source_roi_rows=(rows+1).reshape(-1,1),
+            roi_curation='Selected existing extraction rows; original trace values and neuropil masks retained',
             trace_source='registered movie WITHOUT SUPPORT',
             coordinates='stat.xpix/ypix zero based; frameMap frame/file/page one based',
             frameMap_columns='frame,fileIndex,pageIndex,timeSeconds',
@@ -669,11 +673,11 @@ def export_selected_roi(session, roi_index, destination, trace_names, normalized
                         show_stim=True, display_percentile=99.5):
     """Export one selected ROI as numeric MAT, trace PNG/PDF/FIG, and mask-FOV PNG/PDF."""
     result=Path(session['result']); ops=np.load(result/'ops.npy',allow_pickle=True).item()
-    stat=list(np.load(result/'stat.npy',allow_pickle=True))
+    stat,rows,extracted=select_trace_rows(session)
     roi_index=int(roi_index)
     if not 0<=roi_index<len(stat): raise ValueError('Select a valid ROI first.')
     s=stat[roi_index]; nframes=int(ops['nframes'])
-    arrays={name:np.load(result/(name+'.npy'),mmap_mode='r') for name in ('F','Fneu','Fc','dff','spks')}
+    arrays=load_trace_arrays(result,('F','Fneu','Fc','dff','spks'),len(extracted)); source_row=rows[roi_index]
     times=session.get('frame_times')
     if times is None: times=np.arange(nframes)/float(ops.get('fs',23.2))
     times=np.asarray(times,dtype='float64').reshape(-1)
@@ -694,7 +698,7 @@ def export_selected_roi(session, roi_index, destination, trace_names, normalized
     roi_stat=dict(ypix=np.asarray(s['ypix'],dtype='int64'),xpix=np.asarray(s['xpix'],dtype='int64'),
                   lam=np.asarray(s['lam'],dtype='float32'),accepted=bool(s.get('accepted',True)),
                   reviewed=bool(s.get('reviewed',False)),probability=float(s.get('probability',np.nan)))
-    payload={name:np.asarray(value[roi_index],dtype='float32').reshape(1,-1) for name,value in arrays.items()}
+    payload={name:np.asarray(value[source_row],dtype='float32').reshape(1,-1) for name,value in arrays.items()}
     payload.update(time=times.reshape(1,-1),stimFrames=stim_frames.reshape(-1,1),
                    stimTimes=stim_times.reshape(-1,1),stimEndFrames=stim_end_frames.reshape(-1,1),
                    stimEndTimes=stim_end_times.reshape(-1,1),roiMask=mask,registeredMean=mean,
@@ -702,7 +706,7 @@ def export_selected_roi(session, roi_index, destination, trace_names, normalized
                    roiId=str(s.get('roi_id','')),roiSource=str(s.get('source','')),
                    displayTraceNames=np.asarray(trace_names,dtype=object),
                    displayNormalized=bool(normalized),displayShowStim=bool(show_stim),
-                   sourceFallResult=str(result))
+                   sourceFallResult=str(result),sourceExtractionRow=np.int64(source_row+1))
     savemat(paths['mat'],payload,do_compression=True,long_field_names=True)
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -710,7 +714,7 @@ def export_selected_roi(session, roi_index, destination, trace_names, normalized
     fig=Figure(figsize=(12,3.2),facecolor='none'); FigureCanvasAgg(fig); ax=fig.add_subplot(111); ax.set_facecolor('none')
     for name in trace_names:
         if name not in arrays: continue
-        values=np.asarray(arrays[name][roi_index],dtype='float64')
+        values=np.asarray(arrays[name][source_row],dtype='float64')
         if normalized:
             finite=values[np.isfinite(values)]
             if len(finite): values=(values-finite.min())/max(float(np.ptp(finite)),1e-9)
@@ -743,9 +747,9 @@ def export_selected_rois(session, roi_indices, destination, trace_names, normali
                          show_stim=True, display_percentile=99.5, log=print):
     """Export one or more ROIs with shared UI colors and metric-specific line styles."""
     result=Path(session['result']); ops=np.load(result/'ops.npy',allow_pickle=True).item()
-    stat=list(np.load(result/'stat.npy',allow_pickle=True)); indices=np.asarray(sorted(set(map(int,roi_indices))),dtype=int)
+    stat,rows,extracted=select_trace_rows(session); indices=np.asarray(sorted(set(map(int,roi_indices))),dtype=int)
     if not len(indices) or np.any(indices<0) or np.any(indices>=len(stat)): raise ValueError('Select valid ROI rows first.')
-    nframes=int(ops['nframes']); arrays={name:np.load(result/(name+'.npy'),mmap_mode='r') for name in ('F','Fneu','Fc','dff','spks')}
+    nframes=int(ops['nframes']); arrays=load_trace_arrays(result,('F','Fneu','Fc','dff','spks'),len(extracted))
     times=session.get('frame_times')
     if times is None: times=np.arange(nframes)/float(ops.get('fs',23.2))
     times=np.asarray(times,dtype='float64').reshape(-1)
@@ -764,13 +768,14 @@ def export_selected_rois(session, roi_indices, destination, trace_names, normali
         ids.append(str(s.get('roi_id',''))); sources.append(str(s.get('source','')))
     colors=np.asarray([roi_color(value) for value in ids],dtype='float64')
     mean=np.asarray(ops['meanImg'],dtype='float32'); sync=session.get('sync') or {}
-    payload={name:np.asarray(value[indices],dtype='float32') for name,value in arrays.items()}
+    payload={name:np.asarray(value[rows[indices]],dtype='float32') for name,value in arrays.items()}
     payload.update(time=times.reshape(1,-1),roiMasks=masks,registeredMean=mean,
                    roiIndices=(indices+1).astype('int64').reshape(-1,1),roiIds=np.asarray(ids,dtype=object).reshape(-1,1),
                    roiSources=np.asarray(sources,dtype=object).reshape(-1,1),roiColors=colors,
                    displayTraceNames=np.asarray(trace_names,dtype=object),displayNormalized=bool(normalized),
                    displayShowStim=bool(show_stim),stimTimes=np.asarray(sync.get('stim_times',[]),dtype='float64').reshape(-1,1),
-                   stimEndTimes=np.asarray(sync.get('stim_end_times',[]),dtype='float64').reshape(-1,1),sourceFallResult=str(result))
+                   stimEndTimes=np.asarray(sync.get('stim_end_times',[]),dtype='float64').reshape(-1,1),sourceFallResult=str(result),
+                   sourceExtractionRows=(rows[indices]+1).astype('int64').reshape(-1,1))
     savemat(paths['mat'],payload,do_compression=True,long_field_names=True)
 
     from matplotlib.figure import Figure
@@ -779,7 +784,7 @@ def export_selected_rois(session, roi_indices, destination, trace_names, normali
     fig=Figure(figsize=(12,4.8),facecolor='none'); FigureCanvasAgg(fig); ax=fig.add_subplot(111); ax.set_facecolor('none')
     for row,index in enumerate(indices):
         for name in trace_names:
-            values=np.asarray(arrays[name][index],dtype='float64')
+            values=np.asarray(arrays[name][rows[index]],dtype='float64')
             if normalized:
                 finite=values[np.isfinite(values)]
                 if len(finite): values=(values-finite.min())/max(float(np.ptp(finite)),1e-9)
@@ -841,11 +846,11 @@ def export_dff_heatmap_fig(values, times, destination, matlab_executable=None, l
 def analyze_trial_responses(session, cfg, log=print):
     """Align stimulus trials, baseline-z-score dF/F, sort ROIs, and export a heatmap."""
     if not session.get('sync'): raise ValueError('Import synchronization MAT before trial analysis.')
-    result=Path(session['result']).resolve(); dff=np.load(result/'dff.npy',mmap_mode='r')
-    stat=session['stat']; accepted=np.asarray([bool(s.get('accepted',True)) for s in stat])
+    result=Path(session['result']).resolve(); stat,rows,extracted=select_trace_rows(session)
+    dff=load_trace_arrays(result,('dff',),len(extracted))['dff']
+    accepted=np.asarray([bool(s.get('accepted',True)) for s in stat])
     cell_indices=np.flatnonzero(accepted)
     if not len(cell_indices): raise ValueError('No ROIs are marked as cells.')
-    if dff.shape[0]!=len(stat): raise ValueError('ROI identities changed. Recompute traces before trial analysis.')
     ops=np.load(result/'ops.npy',allow_pickle=True).item(); nframes=dff.shape[1]
     times=session.get('frame_times')
     if times is None: times=np.arange(nframes,dtype='float64')/float(ops.get('fs',cfg['fs']))
@@ -865,7 +870,7 @@ def analyze_trial_responses(session, cfg, log=print):
     baseline_mask=relative<0
     for trial,onset in enumerate(starts_used):
         sample_times=onset+relative
-        values=np.vstack([np.interp(sample_times,times,np.asarray(dff[index],dtype='float64')) for index in cell_indices])
+        values=np.vstack([np.interp(sample_times,times,np.asarray(dff[rows[index]],dtype='float64')) for index in cell_indices])
         base=values[:,baseline_mask]; mean=base.mean(1,keepdims=True); std=base.std(1,ddof=1,keepdims=True)
         std[~np.isfinite(std)|(std<1e-6)]=np.nan
         trial_z[:,trial,:]=((values-mean)/std).astype('float32')
@@ -883,6 +888,7 @@ def analyze_trial_responses(session, cfg, log=print):
                  responseScore=response_score.reshape(-1,1),sortOrder=(order+1).reshape(-1,1),
                  roiIndices=(cell_indices+1).reshape(-1,1),sortedRoiIndices=(sorted_indices+1).reshape(-1,1),
                  roiIds=np.asarray([stat[i]['roi_id'] for i in cell_indices],dtype=object),
+                 sourceExtractionRows=(rows[cell_indices]+1).reshape(-1,1),
                  stimulusOnsets=starts_used.reshape(-1,1),stimulusOffsets=ends_used.reshape(-1,1),
                  baselineSeconds=baseline,postSeconds=post,stimulusDuration=stim_duration,
                  zScoreDefinition='per ROI and trial: (dff - pre-stimulus mean) / pre-stimulus sample SD')
